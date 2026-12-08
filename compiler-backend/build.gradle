@@ -1,0 +1,7 @@
+// compiler-backend : lowering, class-file writer, JVM and Android targets.
+dependencies {
+    implementation project(':compiler-api')
+    implementation project(':compiler-frontend')
+    implementation project(':compiler-semantic')
+}
+dependencies { testImplementation 'junit:junit:4.13.2' }

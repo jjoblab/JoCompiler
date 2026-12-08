@@ -1,0 +1,5 @@
+// compiler-classpath : directories, JARs, JDK (jrt:/) and Android libraries.
+dependencies {
+    implementation project(':compiler-api')
+}
+dependencies { testImplementation 'junit:junit:4.13.2' }

@@ -1,0 +1,7 @@
+// compiler-semantic : symbols, types, attribution.
+dependencies {
+    implementation project(':compiler-api')
+    implementation project(':compiler-frontend')
+    implementation project(':compiler-classpath')
+}
+dependencies { testImplementation 'junit:junit:4.13.2' }

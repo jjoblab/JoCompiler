@@ -1,0 +1,54 @@
+// JoCompiler root build configuration.
+// Milestone 1: toolchain Java 17, strict compilation, JUnit tests.
+
+plugins {
+    id 'java'
+}
+
+allprojects {
+    group = 'io.jocompiler'
+    version = '0.1.0-M1'
+}
+
+subprojects {
+    apply plugin: 'java'
+
+    java {
+        toolchain {
+            languageVersion = JavaLanguageVersion.of(17)
+        }
+    }
+
+    compileJava {
+        options.encoding = 'UTF-8'
+        options.deprecation = true
+    }
+
+    compileTestJava {
+        options.encoding = 'UTF-8'
+    }
+
+    tasks.withType(JavaCompile).configureEach {
+        // Deterministic output ordering for reproducible builds.
+        options.incremental = false
+    }
+
+    repositories {
+        mavenCentral()
+    }
+
+    tasks.withType(Test).configureEach {
+        useJUnit()
+        testLogging {
+            events 'failed', 'skipped'
+            exceptionFormat 'full'
+        }
+    }
+}
+
+// Aggregate test report across modules.
+tasks.register('allTests', Task) {
+    group = 'verification'
+    description = 'Runs tests in every module.'
+    dependsOn subprojects.collect { it.tasks.named('test') }
+}

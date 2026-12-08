@@ -1,0 +1,11 @@
+// compiler-tests : end-to-end pipeline tests.
+dependencies {
+    implementation project(':compiler-api')
+    implementation project(':compiler-frontend')
+    implementation project(':compiler-classpath')
+    implementation project(':compiler-semantic')
+    implementation project(':compiler-backend')
+    implementation project(':compiler-cli')
+
+    testImplementation 'junit:junit:4.13.2'
+}

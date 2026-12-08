@@ -1,0 +1,9 @@
+// compiler-cli : command-line entry point.
+dependencies {
+    implementation project(':compiler-api')
+    implementation project(':compiler-frontend')
+    implementation project(':compiler-classpath')
+    implementation project(':compiler-semantic')
+    implementation project(':compiler-backend')
+}
+dependencies { testImplementation 'junit:junit:4.13.2' }

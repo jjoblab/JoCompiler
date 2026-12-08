@@ -1,0 +1,3 @@
+// compiler-api : public API, source management, diagnostics.
+// Depends on nothing but the JDK.
+dependencies { testImplementation 'junit:junit:4.13.2' }

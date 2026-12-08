@@ -1,0 +1,9 @@
+rootProject.name = 'JoCompiler'
+
+include 'compiler-api'
+include 'compiler-frontend'
+include 'compiler-classpath'
+include 'compiler-semantic'
+include 'compiler-backend'
+include 'compiler-cli'
+include 'compiler-tests'

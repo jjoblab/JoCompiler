@@ -1,0 +1,5 @@
+// compiler-frontend : lexer, parser, AST.
+dependencies {
+    implementation project(':compiler-api')
+}
+dependencies { testImplementation 'junit:junit:4.13.2' }
