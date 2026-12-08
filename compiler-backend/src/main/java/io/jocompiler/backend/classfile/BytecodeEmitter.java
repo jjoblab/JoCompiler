@@ -476,6 +476,14 @@ public final class BytecodeEmitter {
         push(VerificationType.INTEGER, "I");
     }
 
+    /** Emits a unary negation opcode (pop 1, push 1) for the descriptor. */
+    public void emitNegation(int opcode, String resultDescriptor) {
+        pop();
+        instructions.add(new Instruction(opcode, new int[0], null,
+                "neg 0x" + Integer.toHexString(opcode)));
+        push(verificationTypeOf(resultDescriptor), resultDescriptor);
+    }
+
     /** Emits the right return opcode for the descriptor. */
     public void emitReturn(String descriptor) {
         if (descriptor.equals("V")) {

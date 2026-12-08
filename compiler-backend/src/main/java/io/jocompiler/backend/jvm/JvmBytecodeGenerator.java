@@ -208,7 +208,12 @@ public final class JvmBytecodeGenerator {
             BytecodeEmitter.Label endLabel = emitter.newLabel();
             generateCondition(iff.condition(), elseLabel, emitter, localSlots);
             generateStatement(iff.thenBranch(), emitter, localSlots);
-            emitter.emitGoto(endLabel, "goto end");
+            // If the then-branch ends in an unconditional jump (break/
+            // continue/return), the goto end would be dead code — emit it
+            // only when the then-branch can fall through.
+            if (statementCanCompleteNormally(iff.thenBranch())) {
+                emitter.emitGoto(endLabel, "goto end");
+            }
             emitter.bind(elseLabel);
             if (iff.elseBranch() != null) {
                 generateStatement(iff.elseBranch(), emitter, localSlots);
@@ -325,6 +330,32 @@ public final class JvmBytecodeGenerator {
 
     // ------------------------------------------------------------------
     // Switch
+
+    /**
+     * Conservative approximation of JLS "can complete normally": a statement
+     * that always transfers control away (return/break/continue in tail
+     * position) cannot fall through.
+     */
+    private boolean statementCanCompleteNormally(Statement stmt) {
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement
+                || stmt instanceof BreakStatement
+                || stmt instanceof ContinueStatement) {
+            return false;
+        }
+        if (stmt instanceof BlockStatement block) {
+            // only the last statement matters for fall-through
+            return block.statements().isEmpty()
+                    || statementCanCompleteNormally(block.statements().get(block.statements().size() - 1));
+        }
+        if (stmt instanceof IfStatement iff) {
+            if (iff.elseBranch() == null) {
+                return true; // the empty else path falls through
+            }
+            return statementCanCompleteNormally(iff.thenBranch())
+                    || statementCanCompleteNormally(iff.elseBranch());
+        }
+        return true;
+    }
 
     private void generateSwitch(SwitchStatement sw, BytecodeEmitter emitter,
                                 Map<String, Integer> localSlots) {
@@ -555,16 +586,27 @@ public final class JvmBytecodeGenerator {
             }
             case MINUS -> {
                 generateExpression(unary.operand(), emitter, localSlots);
-                String d = typeOf(unary.operand()).descriptor();
-                emitter.emitArithmetic(0x74, 0x75, 0x76, 0x77, typeOf(unary).descriptor());
+                // negation is a UNARY opcode (pop 1, push 1): ineg/lneg/fneg/dneg
+                String result = typeOf(unary).descriptor();
+                int opcode = switch (result.charAt(0)) {
+                    case 'J' -> 0x75;
+                    case 'F' -> 0x76;
+                    case 'D' -> 0x77;
+                    default -> 0x74;
+                };
+                emitter.emitNegation(opcode, result);
             }
             case PLUS -> generateExpression(unary.operand(), emitter, localSlots);
             case BIT_NOT -> {
                 generateExpression(unary.operand(), emitter, localSlots);
-                // ~x = -x - 1
+                // ~x = -x - 1 (negation is unary, then subtract 1)
                 String d = typeOf(unary).descriptor();
-                emitter.emitArithmetic(0x74, 0x75, 0x76, 0x77, d);
-                emitter.emitIntConstant(-1);
+                int negOpcode = switch (d.charAt(0)) {
+                    case 'J' -> 0x75;
+                    default -> 0x74;
+                };
+                emitter.emitNegation(negOpcode, d);
+                emitter.emitIntConstant(1);
                 emitConversionTo(emitter, TypeDescriptor.INT, d);
                 emitter.emitArithmetic(0x64, 0x65, 0x66, 0x67, d);
             }
@@ -582,13 +624,15 @@ public final class JvmBytecodeGenerator {
                 int delta = unary.operator() == UnaryExpression.Operator.PREFIX_INCREMENT ? 1 : -1;
                 if (d.equals("I")) {
                     emitter.emitIinc(slot, delta);
-                } else {
+                    // prefix leaves the NEW value on the stack
                     emitter.emitLoadLocal(slot, d);
+                } else {
                     emitter.emitLoadLocal(slot, d);
                     emitter.emitIntConstant(delta);
                     emitConversionTo(emitter, TypeDescriptor.INT, d);
                     emitter.emitArithmetic(0x60, 0x61, 0x62, 0x63, d);
                     emitter.emitStoreLocal(slot, d);
+                    // prefix leaves the NEW value on the stack
                     emitter.emitLoadLocal(slot, d);
                 }
             }
@@ -609,7 +653,7 @@ public final class JvmBytecodeGenerator {
                     emitter.emitLoadLocal(slot, d);
                     emitter.emitIinc(slot, delta);
                 } else {
-                    // long etc: load old, load again, delta, add, store
+                    // long etc: old value stays; new stored
                     emitter.emitLoadLocal(slot, d);
                     emitter.emitLoadLocal(slot, d);
                     emitter.emitIntConstant(delta);
