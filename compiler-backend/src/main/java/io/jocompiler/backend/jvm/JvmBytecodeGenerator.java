@@ -9,25 +9,48 @@ import io.jocompiler.backend.classfile.BytecodeEmitter;
 import io.jocompiler.backend.classfile.ClassFileWriter;
 import io.jocompiler.backend.classfile.ConstantPoolBuilder;
 import io.jocompiler.frontend.ast.CompilationUnit;
+import io.jocompiler.frontend.ast.Modifier;
+import io.jocompiler.frontend.ast.expr.AssignmentExpression;
 import io.jocompiler.frontend.ast.expr.BinaryExpression;
+import io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression;
+import io.jocompiler.frontend.ast.expr.ConditionalExpression;
+import io.jocompiler.frontend.ast.expr.DoubleLiteral;
 import io.jocompiler.frontend.ast.Expression;
-import io.jocompiler.frontend.ast.expr.FieldAccessExpression;
+import io.jocompiler.frontend.ast.expr.FloatLiteral;
+import io.jocompiler.frontend.ast.expr.IdentifierExpression;
+import io.jocompiler.frontend.ast.expr.IntLiteral;
+import io.jocompiler.frontend.ast.expr.LongLiteral;
 import io.jocompiler.frontend.ast.expr.MethodInvocationExpression;
 import io.jocompiler.frontend.ast.expr.StringLiteral;
+import io.jocompiler.frontend.ast.expr.UnaryExpression;
 import io.jocompiler.frontend.ast.stmt.BlockStatement;
+import io.jocompiler.frontend.ast.stmt.BreakStatement;
+import io.jocompiler.frontend.ast.stmt.ContinueStatement;
 import io.jocompiler.frontend.ast.stmt.ExpressionStatement;
+import io.jocompiler.frontend.ast.stmt.ForStatement;
+import io.jocompiler.frontend.ast.stmt.IfStatement;
+import io.jocompiler.frontend.ast.stmt.LocalVariableStatement;
+import io.jocompiler.frontend.ast.stmt.ReturnStatement;
 import io.jocompiler.frontend.ast.Statement;
+import io.jocompiler.frontend.ast.stmt.SwitchStatement;
+import io.jocompiler.frontend.ast.stmt.WhileStatement;
 import io.jocompiler.semantic.Attribution;
 import io.jocompiler.semantic.TypeDescriptor;
 
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
+import java.util.Stack;
+
 /**
- * JVM bytecode generator for the M1 language subset.
+ * JVM bytecode generator for the M2 language subset.
  *
  * <p>Lowers the attributed AST directly to instructions (no separate IR,
- * as specified for v1). The constant pool is built during generation and
- * shared with the class writer, so pool indices are final when
- * instructions are assembled. An expression without attribution is an
- * internal error that aborts the method's emission.</p>
+ * per the v1 specification). Locals use the slots computed by the semantic
+ * analyzer (stored in the attribution side-table). Control flow uses the
+ * emitter's labels; the emitter derives StackMapTable frames from its
+ * simulation. Break/continue are resolved with a loop-context stack.</p>
  */
 public final class JvmBytecodeGenerator {
 
@@ -36,12 +59,21 @@ public final class JvmBytecodeGenerator {
     private final int targetVersion;
     private final ConstantPoolBuilder pool = new ConstantPoolBuilder();
 
+    /** Loop context for break/continue: labels of the loop end and body start. */
+    private record LoopContext(BytecodeEmitter.Label breakTarget, BytecodeEmitter.Label continueTarget) {
+    }
+
+    private final Stack<LoopContext> loops = new Stack<>();
+
     public JvmBytecodeGenerator(Attribution attribution, DiagnosticReporter diagnostics,
                                 int targetVersion) {
         this.attribution = attribution;
         this.diagnostics = diagnostics;
         this.targetVersion = targetVersion;
     }
+
+    // ------------------------------------------------------------------
+    // Entry point
 
     /**
      * Generates the class file bytes for one compilation unit.
@@ -50,7 +82,6 @@ public final class JvmBytecodeGenerator {
      */
     public byte[] generate(CompilationUnit unit, String sourceFileName) {
         String internalName = internalNameOf(unit);
-        // ACC_PUBLIC | ACC_SUPER
         ClassFileWriter writer = new ClassFileWriter(targetVersion, internalName,
                 "java/lang/Object", 0x0021, sourceFileName, pool);
 
@@ -62,170 +93,14 @@ public final class JvmBytecodeGenerator {
                 continue;
             }
             String descriptor = methodDescriptorOf(method);
-            MethodResult result = generateMethodBody(method.body(), method);
+            MethodResult result = generateMethodBody(method, descriptor);
             writer.addMethod(methodAccessFlags(method), method.name(), descriptor,
-                    result.code, result.maxStack, result.maxLocals, result.lineNumbers);
+                    result.code, result.maxStack, result.maxLocals, result.lineNumbers,
+                    result.stackMapTable);
         }
 
         return writer.toByteArray();
     }
-
-    // ------------------------------------------------------------------
-    // Default constructor
-
-    private byte[] defaultConstructorCode() {
-        BytecodeEmitter emitter = new BytecodeEmitter(pool);
-        emitter.emit(0x2a, "aload_0");
-        emitter.emitInvokeSpecial("java/lang/Object", "<init>", "()V");
-        emitter.emit(0xb1, "return");
-        return emitter.assemble();
-    }
-
-    // ------------------------------------------------------------------
-    // Method bodies
-
-    private record MethodResult(byte[] code, int maxStack, int maxLocals, int[] lineNumbers) {
-    }
-
-    private MethodResult generateMethodBody(BlockStatement body,
-                                            io.jocompiler.frontend.ast.MethodDeclaration method) {
-        BytecodeEmitter emitter = new BytecodeEmitter(pool);
-        emitter.setMaxLocals(method.parameters().size());
-        boolean isStatic = method.hasModifier(io.jocompiler.frontend.ast.Modifier.STATIC);
-        if (!isStatic) {
-            // slot 0 is `this`
-            emitter.setMaxLocals(method.parameters().size() + 1);
-        }
-
-        for (Statement stmt : body.statements()) {
-            generateStatement(stmt, emitter);
-        }
-        // implicit return at the end of a void method
-        emitter.emit(BytecodeEmitter.RETURN, "return");
-        return new MethodResult(emitter.assemble(), emitter.maxStack(),
-                emitter.maxLocals(), emitter.lineNumberPairs());
-    }
-
-    private void generateStatement(Statement stmt, BytecodeEmitter emitter) {
-        if (stmt instanceof ExpressionStatement es) {
-            emitter.markLine(stmt.position().line());
-            generateExpression(es.expression(), emitter);
-            return;
-        }
-        if (stmt instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement rs) {
-            emitter.markLine(stmt.position().line());
-            if (rs.value() != null) {
-                generateExpression(rs.value(), emitter);
-                // M1 generates void or String-returning methods only.
-                emitter.emit(BytecodeEmitter.RETURN, "areturn");
-            } else {
-                emitter.emit(BytecodeEmitter.RETURN, "return");
-            }
-            return;
-        }
-        internalError("statement " + stmt.getClass().getSimpleName()
-                + " is not implemented in the M1 generator", stmt.position());
-    }
-
-    private void generateExpression(Expression expr, BytecodeEmitter emitter) {
-        if (expr instanceof StringLiteral sl) {
-            emitter.emitLdcString(sl.value());
-            emitter.raiseStack(1);
-            return;
-        }
-        if (expr instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression id) {
-            // A class name used as a qualifier (System in System.out...):
-            // nothing is pushed on the stack; the member access that
-            // follows is a static access.
-            TypeDescriptor type = typeDescriptorOf(expr);
-            if (type.internalClassName() == null) {
-                internalError("identifier '" + id.name() + "' does not name a class",
-                        expr.position());
-            }
-            return;
-        }
-        if (expr instanceof BinaryExpression bin
-                && bin.operator() == BinaryExpression.Operator.PLUS) {
-            // string concatenation: StringBuilder.append chain (M1).
-            // On the stack the chain holds: [args...] StringBuilder (value
-            // being appended) — peak of 3 for this subtree.
-            emitter.emitNewStringBuilder();
-            generateExpression(bin.left(), emitter);
-            emitter.emitInvokeVirtual("java/lang/StringBuilder", "append",
-                    "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
-            generateExpression(bin.right(), emitter);
-            emitter.emitInvokeVirtual("java/lang/StringBuilder", "append",
-                    "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
-            emitter.emitInvokeVirtual("java/lang/StringBuilder", "toString",
-                    "()Ljava/lang/String;");
-            emitter.raiseStack(3);
-            return;
-        }
-        if (expr instanceof FieldAccessExpression fa) {
-            generateExpression(fa.receiver(), emitter);
-            String owner = resolveOwner(fa.receiver());
-            TypeDescriptor fieldType = typeDescriptorOf(fa);
-            emitter.emitGetStatic(owner, fa.name(), fieldType.descriptor());
-            emitter.raiseStack(stackDepthOf(expr));
-            return;
-        }
-        if (expr instanceof MethodInvocationExpression call) {
-            generateExpression(call.receiver(), emitter);
-            int peak = 1;
-            for (Expression arg : call.arguments()) {
-                generateExpression(arg, emitter);
-                peak++;
-                emitter.raiseStack(peak);
-            }
-            emitter.raiseStack(stackDepthOf(expr));
-            String owner = resolveOwner(call.receiver());
-            emitter.emitInvokeVirtual(owner, call.name(), callDescriptor(call));
-            // result discarded or consumed by the statement
-            return;
-        }
-        internalError("expression " + expr.getClass().getSimpleName()
-                + " is not implemented in the M1 generator", expr.position());
-    }
-
-    /**
-     * Operand stack depth an expression needs while being evaluated,
-     * counted above whatever the enclosing context already holds.
-     *
-     * <ul>
-     *   <li>literals and static-field reads: 1</li>
-     *   <li>string concatenation: 3 (value, StringBuilder, copy)</li>
-     *   <li>method calls: receiver + deepest argument + 1</li>
-     * </ul>
-     */
-    private int stackDepthOf(Expression expr) {
-        if (expr instanceof StringLiteral) {
-            return 1;
-        }
-        if (expr instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression) {
-            return 0; // class-name qualifier pushes nothing
-        }
-        if (expr instanceof BinaryExpression bin
-                && bin.operator() == BinaryExpression.Operator.PLUS) {
-            // StringBuilder chain: 1 (builder) + 1 (value) + 1 (dup/new) = 3
-            return 3;
-        }
-        if (expr instanceof FieldAccessExpression fa) {
-            return stackDepthOf(fa.receiver()) + 1;
-        }
-        if (expr instanceof MethodInvocationExpression call) {
-            int depth = stackDepthOf(call.receiver()) + 1; // receiver
-            int argBase = depth; // receiver stays under the args
-            int argPeak = 0;
-            for (Expression arg : call.arguments()) {
-                argPeak = Math.max(argPeak, stackDepthOf(arg));
-            }
-            return Math.max(depth + argPeak, argBase + call.arguments().size());
-        }
-        return 1;
-    }
-
-    // ------------------------------------------------------------------
-    // Descriptors and names
 
     private String internalNameOf(CompilationUnit unit) {
         String pkg = unit.packageName().replace('.', '/');
@@ -233,13 +108,932 @@ public final class JvmBytecodeGenerator {
         return pkg.isEmpty() ? name : pkg + "/" + name;
     }
 
+    private byte[] defaultConstructorCode() {
+        BytecodeEmitter emitter = new BytecodeEmitter(pool);
+        // push `this` (slot 0) for the simulation, then emit aload_0
+        emitter.declareLocal(0, "Ljava/lang/Object;");
+        emitter.emit(0x2a, "aload_0");
+        emitter.pushRaw(1); // this reference on the stack
+        emitter.emitInvokeSpecial("java/lang/Object", "<init>", "()V");
+        emitter.emit(BytecodeEmitter.RETURN, "return");
+        return emitter.assemble();
+    }
+
+    // ------------------------------------------------------------------
+    // Method bodies
+
+    private record MethodResult(byte[] code, int maxStack, int maxLocals, int[] lineNumbers,
+                                byte[] stackMapTable) {
+    }
+
+    private MethodResult generateMethodBody(io.jocompiler.frontend.ast.MethodDeclaration method,
+                                            String descriptor) {
+        BytecodeEmitter emitter = new BytecodeEmitter(pool);
+        boolean isStatic = method.hasModifier(Modifier.STATIC);
+        emitter.reserveLocals(parameterDescriptors(method), !isStatic);
+
+        // locals: declare parameter slots, then walk the body
+        Map<String, Integer> localSlots = new HashMap<>();
+        int slot = isStatic ? 0 : 1;
+        for (var p : method.parameters()) {
+            String d = sourceTypeToDescriptor(p.type().name(), p.type().arrayDimensions()).descriptor();
+            localSlots.put(p.name(), slot);
+            slot += d.equals("J") || d.equals("D") ? 2 : 1;
+        }
+        loops.clear();
+        generateBlock(method.body(), emitter, localSlots);
+        // implicit return at the end of the method body
+        String returnType = descriptor.substring(descriptor.indexOf(')') + 1);
+        emitter.emitReturn(returnType);
+
+        return new MethodResult(emitter.assemble(), emitter.maxStack(), emitter.maxLocals(),
+                emitter.lineNumberPairs(), emitter.stackMapTable());
+    }
+
+    private List<String> parameterDescriptors(io.jocompiler.frontend.ast.MethodDeclaration method) {
+        List<String> descriptors = new ArrayList<>();
+        for (var p : method.parameters()) {
+            descriptors.add(sourceTypeToDescriptor(p.type().name(),
+                    p.type().arrayDimensions()).descriptor());
+        }
+        return descriptors;
+    }
+
+    // ------------------------------------------------------------------
+    // Statements
+
+    private void generateBlock(BlockStatement block, BytecodeEmitter emitter,
+                               Map<String, Integer> localSlots) {
+        // locals declared in this block shadow outer ones for the generator
+        Map<String, Integer> shadowed = new HashMap<>(localSlots);
+        for (Statement stmt : block.statements()) {
+            generateStatement(stmt, emitter, shadowed);
+        }
+    }
+
+    private void generateStatement(Statement stmt, BytecodeEmitter emitter,
+                                    Map<String, Integer> localSlots) {
+        if (stmt instanceof LocalVariableStatement local) {
+            emitter.markLine(stmt.position().line());
+            String typeDescriptor = sourceTypeToDescriptor(local.type().name(),
+                    local.type().arrayDimensions()).descriptor();
+            for (var declarator : local.variables()) {
+                if (declarator.initializer() != null) {
+                    generateExpression(declarator.initializer(), emitter, localSlots);
+                    // implicit conversion if narrower local type
+                    emitConversionTo(emitter, typeOf(declarator.initializer()),
+                            typeDescriptor);
+                    int slot = allocateSlot(localSlots, declarator.name(), typeDescriptor, emitter);
+                    emitter.emitStoreLocal(slot, typeDescriptor);
+                } else {
+                    // reserve the slot with a TOP (unusable) type until assigned
+                    allocateSlot(localSlots, declarator.name(), typeDescriptor, emitter);
+                }
+            }
+            return;
+        }
+        if (stmt instanceof ExpressionStatement es) {
+            emitter.markLine(stmt.position().line());
+            generateExpression(es.expression(), emitter, localSlots);
+            // discard a non-void result on the stack
+            TypeDescriptor type = typeOf(es.expression());
+            if (type != null && !type.isVoid()) {
+                emitter.emitPop();
+            }
+            return;
+        }
+        if (stmt instanceof IfStatement iff) {
+            emitter.markLine(stmt.position().line());
+            BytecodeEmitter.Label elseLabel = emitter.newLabel();
+            BytecodeEmitter.Label endLabel = emitter.newLabel();
+            generateCondition(iff.condition(), elseLabel, emitter, localSlots);
+            generateStatement(iff.thenBranch(), emitter, localSlots);
+            emitter.emitGoto(endLabel, "goto end");
+            emitter.bind(elseLabel);
+            if (iff.elseBranch() != null) {
+                generateStatement(iff.elseBranch(), emitter, localSlots);
+            }
+            emitter.bind(endLabel);
+            return;
+        }
+        if (stmt instanceof WhileStatement whiles && !whiles.isDoWhile()) {
+            emitter.markLine(stmt.position().line());
+            BytecodeEmitter.Label start = emitter.newLabel();
+            BytecodeEmitter.Label end = emitter.newLabel();
+            emitter.bind(start);
+            generateCondition(whiles.condition(), end, emitter, localSlots);
+            loops.push(new LoopContext(end, start));
+            generateStatement(whiles.body(), emitter, localSlots);
+            loops.pop();
+            emitter.emitGoto(start, "goto cond");
+            emitter.bind(end);
+            return;
+        }
+        if (stmt instanceof WhileStatement doWhile) {
+            // do { body } while (cond): body first, then condition, branch back
+            emitter.markLine(stmt.position().line());
+            BytecodeEmitter.Label start = emitter.newLabel();
+            BytecodeEmitter.Label end = emitter.newLabel();
+            emitter.bind(start);
+            loops.push(new LoopContext(end, start));
+            generateStatement(doWhile.body(), emitter, localSlots);
+            loops.pop();
+            generateCondition(doWhile.condition(), end, emitter, localSlots);
+            emitter.emitGoto(start, "goto body");
+            emitter.bind(end);
+            return;
+        }
+        if (stmt instanceof ForStatement fors) {
+            emitter.markLine(stmt.position().line());
+            Map<String, Integer> loopSlots = new HashMap<>(localSlots);
+            if (fors.initializer() != null) {
+                generateStatement(fors.initializer(), emitter, loopSlots);
+            }
+            BytecodeEmitter.Label start = emitter.newLabel();
+            BytecodeEmitter.Label end = emitter.newLabel();
+            BytecodeEmitter.Label update = emitter.newLabel();
+            emitter.bind(start);
+            if (fors.condition() != null) {
+                generateCondition(fors.condition(), end, emitter, loopSlots);
+            }
+            loops.push(new LoopContext(end, update));
+            generateStatement(fors.body(), emitter, loopSlots);
+            loops.pop();
+            emitter.bind(update);
+            if (fors.update() != null) {
+                TypeDescriptor updateType = typeOf(fors.update());
+                generateExpression(fors.update(), emitter, loopSlots);
+                if (updateType != null && !updateType.isVoid()) {
+                    emitter.emitPop();
+                }
+            }
+            emitter.emitGoto(start, "goto cond");
+            emitter.bind(end);
+            return;
+        }
+        if (stmt instanceof ReturnStatement ret) {
+            emitter.markLine(stmt.position().line());
+            if (ret.value() != null) {
+                generateExpression(ret.value(), emitter, localSlots);
+                // conversion handled by emitReturn's descriptor (from attribution)
+                emitter.emitReturn(typeOf(ret.value()).descriptor());
+            } else {
+                emitter.emitReturn("V");
+            }
+            return;
+        }
+        if (stmt instanceof BlockStatement block) {
+            generateBlock(block, emitter, localSlots);
+            return;
+        }
+        if (stmt instanceof BreakStatement) {
+            if (loops.isEmpty()) {
+                internalError("break outside of a loop or switch", stmt.position());
+                return;
+            }
+            emitter.emitGoto(loops.peek().breakTarget(), "break");
+            return;
+        }
+        if (stmt instanceof ContinueStatement) {
+            if (loops.isEmpty()) {
+                internalError("continue outside of a loop", stmt.position());
+                return;
+            }
+            emitter.emitGoto(loops.peek().continueTarget(), "continue");
+            return;
+        }
+        if (stmt instanceof SwitchStatement sw) {
+            generateSwitch(sw, emitter, localSlots);
+            return;
+        }
+        internalError("statement " + stmt.getClass().getSimpleName()
+                + " is not implemented in the M2 generator", stmt.position());
+    }
+
+    private int allocateSlot(Map<String, Integer> localSlots, String name, String descriptor,
+                             BytecodeEmitter emitter) {
+        int slot = nextFreeSlot(localSlots);
+        localSlots.put(name, slot);
+        return slot;
+    }
+
+    /** Smallest free slot index not used by the live locals. */
+    private int nextFreeSlot(Map<String, Integer> localSlots) {
+        return localSlots.size() == 0 ? 0
+                : localSlots.values().stream().mapToInt(Integer::intValue).max().getAsInt() + 1;
+    }
+
+    // ------------------------------------------------------------------
+    // Switch
+
+    private void generateSwitch(SwitchStatement sw, BytecodeEmitter emitter,
+                                Map<String, Integer> localSlots) {
+        emitter.markLine(sw.position().line());
+        generateExpression(sw.selector(), emitter, localSlots);
+        // selector must be int on the stack: convert narrower integral types
+        emitConversionTo(emitter, typeOf(sw.selector()), "I");
+
+        BytecodeEmitter.Label defaultLabel = emitter.newLabel();
+        BytecodeEmitter.Label endLabel = emitter.newLabel();
+        List<BytecodeEmitter.SwitchEntry> entries = new ArrayList<>();
+        // case labels and bodies in SOURCE order (bind order must match
+        // program order for the StackMapTable deltas).
+        List<BytecodeEmitter.Label> caseLabels = new ArrayList<>();
+        List<List<Statement>> caseBodies = new ArrayList<>();
+        List<Statement> defaultBody = List.of();
+
+        for (var c : sw.cases()) {
+            if (c.isDefault()) {
+                defaultBody = c.statements();
+                continue;
+            }
+            BytecodeEmitter.Label caseLabel = emitter.newLabel();
+            entries.add(new BytecodeEmitter.SwitchEntry(intValueOf(c.constant()), caseLabel));
+            caseLabels.add(caseLabel);
+            caseBodies.add(c.statements());
+        }
+        emitter.emitSwitch(entries, defaultLabel, "switch");
+        for (int i = 0; i < caseLabels.size(); i++) {
+            emitter.bind(caseLabels.get(i));
+            loops.push(new LoopContext(endLabel, endLabel));
+            for (Statement s : caseBodies.get(i)) {
+                generateStatement(s, emitter, localSlots);
+            }
+            loops.pop();
+        }
+        emitter.bind(defaultLabel);
+        if (!defaultBody.isEmpty()) {
+            loops.push(new LoopContext(endLabel, endLabel));
+            for (Statement s : defaultBody) {
+                generateStatement(s, emitter, localSlots);
+            }
+            loops.pop();
+        }
+        emitter.bind(endLabel);
+    }
+
+    private int intValueOf(Expression constant) {
+        if (constant instanceof IntLiteral lit) {
+            return lit.value();
+        }
+        if (constant instanceof io.jocompiler.frontend.ast.expr.CharLiteral lit) {
+            return lit.value();
+        }
+        internalError("switch case constant must be an int or char literal",
+                constant.position());
+        return 0;
+    }
+
+    // ------------------------------------------------------------------
+    // Expressions
+
+    private void generateExpression(Expression expr, BytecodeEmitter emitter,
+                                    Map<String, Integer> localSlots) {
+        if (expr instanceof StringLiteral sl) {
+            emitter.emitLdcString(sl.value());
+            return;
+        }
+        if (expr instanceof IntLiteral lit) {
+            emitter.emitIntConstant(lit.value());
+            return;
+        }
+        if (expr instanceof LongLiteral lit) {
+            emitter.emitLongConstant(lit.value());
+            return;
+        }
+        if (expr instanceof FloatLiteral lit) {
+            emitter.emitLdcFloat(lit.value());
+            return;
+        }
+        if (expr instanceof DoubleLiteral lit) {
+            emitter.emitDoubleConstant(lit.value());
+            return;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.BooleanLiteral lit) {
+            emitter.emitIntConstant(lit.value() ? 1 : 0);
+            return;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.CharLiteral lit) {
+            emitter.emitIntConstant(lit.value());
+            return;
+        }
+        if (expr instanceof IdentifierExpression id) {
+            // local variable or class name qualifier
+            Integer slot = localSlots.get(id.name());
+            if (slot != null) {
+                String descriptor = typeOf(expr).descriptor();
+                emitter.emitLoadLocal(slot, descriptor);
+                return;
+            }
+            // class-name qualifier (System): pushes nothing
+            TypeDescriptor type = typeOf(expr);
+            if (type.internalClassName() == null) {
+                internalError("identifier '" + id.name() + "' does not name a class or local",
+                        expr.position());
+            }
+            return;
+        }
+        if (expr instanceof AssignmentExpression assign) {
+            generateAssignment(assign.target(), assign.value(), null, emitter, localSlots);
+            // the assignment expression's value: re-load the variable
+            if (assign.target() instanceof IdentifierExpression id
+                    && localSlots.containsKey(id.name())) {
+                emitter.emitLoadLocal(localSlots.get(id.name()), typeOf(assign).descriptor());
+            }
+            return;
+        }
+        if (expr instanceof CompoundAssignmentExpression assign) {
+            generateCompoundAssignment(assign, emitter, localSlots);
+            if (assign.target() instanceof IdentifierExpression id
+                    && localSlots.containsKey(id.name())) {
+                emitter.emitLoadLocal(localSlots.get(id.name()), typeOf(assign).descriptor());
+            }
+            return;
+        }
+        if (expr instanceof ConditionalExpression cond) {
+            BytecodeEmitter.Label elseLabel = emitter.newLabel();
+            BytecodeEmitter.Label endLabel = emitter.newLabel();
+            generateCondition(cond.condition(), elseLabel, emitter, localSlots);
+            generateExpression(cond.thenValue(), emitter, localSlots);
+            emitter.emitGoto(endLabel, "goto end");
+            emitter.bind(elseLabel);
+            generateExpression(cond.elseValue(), emitter, localSlots);
+            emitter.bind(endLabel);
+            return;
+        }
+        if (expr instanceof UnaryExpression unary) {
+            generateUnary(unary, emitter, localSlots);
+            return;
+        }
+        if (expr instanceof BinaryExpression bin) {
+            generateBinary(bin, emitter, localSlots);
+            return;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa) {
+            generateExpression(fa.receiver(), emitter, localSlots);
+            String owner = resolveOwner(fa.receiver());
+            TypeDescriptor fieldType = typeOf(fa);
+            emitter.emitGetStatic(owner, fa.name(), fieldType.descriptor());
+            return;
+        }
+        if (expr instanceof MethodInvocationExpression call) {
+            generateExpression(call.receiver(), emitter, localSlots);
+            int stackBase = 1; // receiver under the args
+            for (Expression arg : call.arguments()) {
+                generateExpression(arg, emitter, localSlots);
+                emitter.raiseStack(stackBase + 1);
+            }
+            String owner = resolveOwner(call.receiver());
+            String callDescriptor = callDescriptor(call);
+            emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
+            return;
+        }
+        internalError("expression " + expr.getClass().getSimpleName()
+                + " is not implemented in the M2 generator", expr.position());
+    }
+
+    /** Emits a plain or compound assignment to an identifier or field. */
+    private void generateAssignment(Expression target, Expression value,
+                                    String extraOperator, BytecodeEmitter emitter,
+                                    Map<String, Integer> localSlots) {
+        generateExpression(value, emitter, localSlots);
+        emitConversionTo(emitter, typeOf(value), typeOf(target).descriptor());
+        if (target instanceof IdentifierExpression id) {
+            Integer slot = localSlots.get(id.name());
+            if (slot == null) {
+                internalError("assignment to unknown variable '" + id.name() + "'",
+                        target.position());
+                return;
+            }
+            emitter.emitStoreLocal(slot, typeOf(target).descriptor());
+            return;
+        }
+        internalError("assignment target " + target.getClass().getSimpleName()
+                + " is not implemented in the M2 generator (fields arrive in M3)",
+                target.position());
+    }
+
+    private void generateCompoundAssignment(CompoundAssignmentExpression assign,
+                                             BytecodeEmitter emitter,
+                                             Map<String, Integer> localSlots) {
+        if (!(assign.target() instanceof IdentifierExpression id)) {
+            internalError("compound assignment target must be a local variable in M2",
+                    assign.position());
+            return;
+        }
+        Integer slot = localSlots.get(id.name());
+        if (slot == null) {
+            internalError("compound assignment to unknown variable '" + id.name() + "'",
+                    assign.position());
+            return;
+        }
+        String targetDescriptor = typeOf(assign.target()).descriptor();
+        // iinc fast path for int ++/-- style compound with constant
+        if (assign.operator() == CompoundAssignmentExpression.Operator.PLUS
+                && assign.value() instanceof IntLiteral lit && targetDescriptor.equals("I")) {
+            emitter.emitIinc(slot, lit.value());
+            return;
+        }
+        if (assign.operator() == CompoundAssignmentExpression.Operator.MINUS
+                && assign.value() instanceof IntLiteral lit && targetDescriptor.equals("I")) {
+            emitter.emitIinc(slot, -lit.value());
+            return;
+        }
+        emitter.emitLoadLocal(slot, targetDescriptor);
+        generateExpression(assign.value(), emitter, localSlots);
+        emitConversionTo(emitter, typeOf(assign.value()), targetDescriptor);
+        emitBinaryOperation(emitter, assign.operator(), targetDescriptor);
+        emitter.emitStoreLocal(slot, targetDescriptor);
+    }
+
+    private void generateUnary(UnaryExpression unary, BytecodeEmitter emitter,
+                               Map<String, Integer> localSlots) {
+        switch (unary.operator()) {
+            case NOT -> {
+                generateExpression(unary.operand(), emitter, localSlots);
+                emitBranchFalseInPlace(emitter);
+            }
+            case MINUS -> {
+                generateExpression(unary.operand(), emitter, localSlots);
+                String d = typeOf(unary.operand()).descriptor();
+                emitter.emitArithmetic(0x74, 0x75, 0x76, 0x77, typeOf(unary).descriptor());
+            }
+            case PLUS -> generateExpression(unary.operand(), emitter, localSlots);
+            case BIT_NOT -> {
+                generateExpression(unary.operand(), emitter, localSlots);
+                // ~x = -x - 1
+                String d = typeOf(unary).descriptor();
+                emitter.emitArithmetic(0x74, 0x75, 0x76, 0x77, d);
+                emitter.emitIntConstant(-1);
+                emitConversionTo(emitter, TypeDescriptor.INT, d);
+                emitter.emitArithmetic(0x64, 0x65, 0x66, 0x67, d);
+            }
+            case PREFIX_INCREMENT, PREFIX_DECREMENT -> {
+                if (!(unary.operand() instanceof IdentifierExpression id)) {
+                    internalError("++/-- requires a variable", unary.position());
+                    return;
+                }
+                Integer slot = localSlots.get(id.name());
+                if (slot == null) {
+                    internalError("++/-- to unknown variable", unary.position());
+                    return;
+                }
+                String d = typeOf(unary.operand()).descriptor();
+                int delta = unary.operator() == UnaryExpression.Operator.PREFIX_INCREMENT ? 1 : -1;
+                if (d.equals("I")) {
+                    emitter.emitIinc(slot, delta);
+                } else {
+                    emitter.emitLoadLocal(slot, d);
+                    emitter.emitLoadLocal(slot, d);
+                    emitter.emitIntConstant(delta);
+                    emitConversionTo(emitter, TypeDescriptor.INT, d);
+                    emitter.emitArithmetic(0x60, 0x61, 0x62, 0x63, d);
+                    emitter.emitStoreLocal(slot, d);
+                    emitter.emitLoadLocal(slot, d);
+                }
+            }
+            case POSTFIX_INCREMENT, POSTFIX_DECREMENT -> {
+                if (!(unary.operand() instanceof IdentifierExpression id)) {
+                    internalError("++/-- requires a variable", unary.position());
+                    return;
+                }
+                Integer slot = localSlots.get(id.name());
+                if (slot == null) {
+                    internalError("++/-- to unknown variable", unary.position());
+                    return;
+                }
+                String d = typeOf(unary.operand()).descriptor();
+                int delta = unary.operator() == UnaryExpression.Operator.POSTFIX_INCREMENT ? 1 : -1;
+                if (d.equals("I")) {
+                    // postfix must leave the OLD value on the stack
+                    emitter.emitLoadLocal(slot, d);
+                    emitter.emitIinc(slot, delta);
+                } else {
+                    // long etc: load old, load again, delta, add, store
+                    emitter.emitLoadLocal(slot, d);
+                    emitter.emitLoadLocal(slot, d);
+                    emitter.emitIntConstant(delta);
+                    emitConversionTo(emitter, TypeDescriptor.INT, d);
+                    emitter.emitArithmetic(0x60, 0x61, 0x62, 0x63, d);
+                    emitter.emitStoreLocal(slot, d);
+                }
+            }
+        }
+    }
+
+    private void generateBinary(BinaryExpression bin, BytecodeEmitter emitter,
+                                Map<String, Integer> localSlots) {
+        // short-circuit logical operators
+        if (bin.operator() == BinaryExpression.Operator.LOGICAL_AND
+                || bin.operator() == BinaryExpression.Operator.LOGICAL_OR) {
+            BytecodeEmitter.Label shortCircuit = emitter.newLabel();
+            BytecodeEmitter.Label end = emitter.newLabel();
+            generateExpression(bin.left(), emitter, localSlots);
+            if (bin.operator() == BinaryExpression.Operator.LOGICAL_AND) {
+                // false short-circuits
+                emitter.emitBranch(0x99 /* ifeq */, shortCircuit, 1, "if false -> short");
+            } else {
+                // true short-circuits
+                emitter.emitBranch(0x9a /* ifne */, shortCircuit, 1, "if true -> short");
+            }
+            generateExpression(bin.right(), emitter, localSlots);
+            emitter.emitGoto(end, "goto end");
+            emitter.bind(shortCircuit);
+            emitter.emitIntConstant(bin.operator() == BinaryExpression.Operator.LOGICAL_AND ? 0 : 1);
+            emitter.bind(end);
+            return;
+        }
+        if (bin.operator() == BinaryExpression.Operator.INSTANCEOF) {
+            internalError("instanceof lowering arrives in M3", bin.position());
+            return;
+        }
+        // string concatenation: dedicated path (operands generated once)
+        if (bin.operator() == BinaryExpression.Operator.PLUS
+                && (isStringType(typeOf(bin.left())) || isStringType(typeOf(bin.right())))) {
+            generateStringConcat(bin, emitter, localSlots);
+            return;
+        }
+        if (isComparison(bin.operator())) {
+            generateComparison(bin, emitter, localSlots);
+            return;
+        }
+        // arithmetic / bitwise / shift: operands then operation
+        generateExpression(bin.left(), emitter, localSlots);
+        generateExpression(bin.right(), emitter, localSlots);
+        String promotion = promotionTypeOf(bin);
+        emitConversionTo(emitter, typeOf(bin.left()), promotion);
+        emitConversionTo(emitter, typeOf(bin.right()), promotion);
+        emitBinaryOperation(emitter, bin.operator(), promotion);
+    }
+
+    private boolean isStringType(TypeDescriptor type) {
+        return type != null && "Ljava/lang/String;".equals(type.descriptor());
+    }
+
+    /** String concatenation: StringBuilder chain (M2: locals as operands). */
+    private void generateStringConcat(BinaryExpression bin, BytecodeEmitter emitter,
+                                      Map<String, Integer> localSlots) {
+        emitter.emitNewStringBuilder();
+        // left side
+        if (isStringType(typeOf(bin.left()))) {
+            generateExpression(bin.left(), emitter, localSlots);
+        } else {
+            // non-string left: value_of style — M2 handles int/long/etc. via
+            // StringBuilder.append overloads resolved at generation time
+            generateExpression(bin.left(), emitter, localSlots);
+        }
+        emitter.emitInvokeVirtual("java/lang/StringBuilder", "append",
+                appendDescriptorOf(bin.left()));
+        generateExpression(bin.right(), emitter, localSlots);
+        emitter.emitInvokeVirtual("java/lang/StringBuilder", "append",
+                appendDescriptorOf(bin.right()));
+        emitter.emitInvokeVirtual("java/lang/StringBuilder", "toString",
+                "()Ljava/lang/String;");
+    }
+
+    /** Descriptor of StringBuilder.append for the operand's type. */
+    private String appendDescriptorOf(Expression operand) {
+        String d = typeOf(operand).descriptor();
+        return "(" + d + ")Ljava/lang/StringBuilder;";
+    }
+
+    /**
+     * Lowers a boolean expression in branch context: emits code that leaves
+     * the decision to conditional jumps instead of materialising 0/1, so
+     * branch targets have a clean (empty) operand stack.
+     */
+    private void generateCondition(Expression condition, BytecodeEmitter.Label falseTarget,
+                                   BytecodeEmitter emitter, Map<String, Integer> localSlots) {
+        if (condition instanceof BinaryExpression bin && isComparison(bin.operator())) {
+            // direct comparison: operands then if_icmp<op> to falseTarget
+            String promotion = promotionTypeOf(bin);
+            generateExpression(bin.left(), emitter, localSlots);
+            emitConversionTo(emitter, typeOf(bin.left()), promotion);
+            generateExpression(bin.right(), emitter, localSlots);
+            emitConversionTo(emitter, typeOf(bin.right()), promotion);
+            int falseOpcode = intComparisonOpcode(negate(bin.operator()));
+            switch (promotion) {
+                case "J" -> {
+                    emitter.emitCompare(0x94, "J");
+                    emitter.emitBranch(comparisonOpcode(negate(bin.operator())), falseTarget, 1,
+                            "lcmp if false");
+                }
+                case "F" -> {
+                    emitter.emitCompare(0x95, "F");
+                    emitter.emitBranch(comparisonOpcode(negate(bin.operator())), falseTarget, 1,
+                            "fcmpl if false");
+                }
+                case "D" -> {
+                    emitter.emitCompare(0x97, "D");
+                    emitter.emitBranch(comparisonOpcode(negate(bin.operator())), falseTarget, 1,
+                            "dcmpl if false");
+                }
+                default -> {
+                    emitter.emitBranch(falseOpcode, falseTarget, 2, "if_icmp false");
+                }
+            }
+            return;
+        }
+        if (condition instanceof BinaryExpression bin
+                && (bin.operator() == BinaryExpression.Operator.LOGICAL_AND
+                    || bin.operator() == BinaryExpression.Operator.LOGICAL_OR)) {
+            // short-circuit in branch context: jump to falseTarget directly
+            
+            BytecodeEmitter.Label end = emitter.newLabel();
+            if (bin.operator() == BinaryExpression.Operator.LOGICAL_AND) {
+                generateCondition(bin.left(), falseTarget, emitter, localSlots);
+                generateCondition(bin.right(), falseTarget, emitter, localSlots);
+            } else {
+                // a || b: if a true -> fall through (true), else evaluate b
+                BytecodeEmitter.Label evaluateRight = emitter.newLabel();
+                generateBranchTrue(bin.left(), evaluateRight, emitter, localSlots);
+                generateCondition(bin.right(), falseTarget, emitter, localSlots);
+                emitter.emitGoto(end, "and-done");
+                emitter.bind(evaluateRight);
+                emitter.emitGoto(end, "or-true");
+                emitter.bind(end);
+            }
+            return;
+        }
+        if (condition instanceof UnaryExpression unary
+                && unary.operator() == UnaryExpression.Operator.NOT) {
+            // !x in branch context: swap the target sense
+            generateConditionTrue(unary.operand(), falseTarget, emitter, localSlots);
+            return;
+        }
+        // general expression: evaluate and branch on the boolean value
+        generateExpression(condition, emitter, localSlots);
+        emitter.emitBranch(0x99 /* ifeq */, falseTarget, 1, "if false");
+    }
+
+    /** Branches to {@code trueTarget} when the condition evaluates to true. */
+    private void generateBranchTrue(Expression condition, BytecodeEmitter.Label trueTarget,
+                                    BytecodeEmitter emitter, Map<String, Integer> localSlots) {
+        // condition == true equivalent: negate comparison against the target
+        BytecodeEmitter.Label skip = emitter.newLabel();
+        generateCondition(condition, skip, emitter, localSlots);
+        emitter.emitGoto(trueTarget, "true");
+        emitter.bind(skip);
+    }
+
+    /** Like {@link #generateCondition} but branches when the operand is true. */
+    private void generateConditionTrue(Expression condition, BytecodeEmitter.Label trueTarget,
+                                        BytecodeEmitter emitter, Map<String, Integer> localSlots) {
+        if (condition instanceof BinaryExpression bin && isComparison(bin.operator())) {
+            String promotion = promotionTypeOf(bin);
+            generateExpression(bin.left(), emitter, localSlots);
+            emitConversionTo(emitter, typeOf(bin.left()), promotion);
+            generateExpression(bin.right(), emitter, localSlots);
+            emitConversionTo(emitter, typeOf(bin.right()), promotion);
+            switch (promotion) {
+                case "J" -> {
+                    emitter.emitCompare(0x94, "J");
+                    emitter.emitBranch(comparisonOpcode(bin.operator()), trueTarget, 1,
+                            "lcmp if true");
+                }
+                case "F" -> {
+                    emitter.emitCompare(0x95, "F");
+                    emitter.emitBranch(comparisonOpcode(bin.operator()), trueTarget, 1,
+                            "fcmpl if true");
+                }
+                case "D" -> {
+                    emitter.emitCompare(0x97, "D");
+                    emitter.emitBranch(comparisonOpcode(bin.operator()), trueTarget, 1,
+                            "dcmpl if true");
+                }
+                default -> emitter.emitBranch(intComparisonOpcode(bin.operator()), trueTarget, 2,
+                        "if_icmp true");
+            }
+            return;
+        }
+        generateExpression(condition, emitter, localSlots);
+        emitter.emitBranch(0x9a /* ifne */, trueTarget, 1, "if true");
+    }
+
+    /** Negated comparison operator (for false branches). */
+    private BinaryExpression.Operator negate(BinaryExpression.Operator op) {
+        return switch (op) {
+            case LT -> BinaryExpression.Operator.GE;
+            case GE -> BinaryExpression.Operator.LT;
+            case GT -> BinaryExpression.Operator.LE;
+            case LE -> BinaryExpression.Operator.GT;
+            case EQ -> BinaryExpression.Operator.NE;
+            case NE -> BinaryExpression.Operator.EQ;
+            default -> op;
+        };
+    }
+
+    private void generateComparison(BinaryExpression bin, BytecodeEmitter emitter,
+                                    Map<String, Integer> localSlots) {
+        // comparisons produce boolean: load both, compare, iconst, or if-cmp
+        String leftType = typeOf(bin.left()).descriptor();
+        String rightType = typeOf(bin.right()).descriptor();
+        String promotion = promotionTypeOf(bin);
+        generateExpression(bin.left(), emitter, localSlots);
+        emitConversionTo(emitter, typeOf(bin.left()), promotion);
+        generateExpression(bin.right(), emitter, localSlots);
+        emitConversionTo(emitter, typeOf(bin.right()), promotion);
+
+        BytecodeEmitter.Label trueLabel = emitter.newLabel();
+        BytecodeEmitter.Label end = emitter.newLabel();
+        switch (promotion) {
+            case "J" -> emitter.emitCompare(0x94, "J"); // lcmp -> int
+            case "F" -> emitter.emitCompare(0x95, "F"); // fcmpl -> int
+            case "D" -> emitter.emitCompare(0x97, "D"); // dcmpl -> int
+            default -> {
+                // int operands: if_icmp<op> consumes both
+                emitter.emitBranch(intComparisonOpcode(bin.operator()), trueLabel, 2,
+                        "if_icmp true");
+                emitter.emitIntConstant(0);
+                emitter.emitGoto(end, "goto end");
+                emitter.bind(trueLabel);
+                emitter.emitIntConstant(1);
+                emitter.bind(end);
+                return;
+            }
+        }
+        // long/float/double: comparison result (int) on the stack; if<op> on it
+        emitter.emitBranch(comparisonOpcode(bin.operator()), trueLabel, 1, "if cmp true");
+        emitter.emitIntConstant(0);
+        emitter.emitGoto(end, "goto end");
+        emitter.bind(trueLabel);
+        emitter.emitIntConstant(1);
+        emitter.bind(end);
+    }
+
+    /** Unary comparison opcodes: applied to one int already on the stack. */
+    private int comparisonOpcode(BinaryExpression.Operator operator) {
+        return switch (operator) {
+            case LT -> 0x9b; // iflt
+            case GE -> 0x9c; // ifge
+            case GT -> 0x9d; // ifgt
+            case LE -> 0x9e; // ifle
+            case EQ -> 0x99; // ifeq
+            case NE -> 0x9a; // ifne
+            default -> throw new IllegalArgumentException("not a comparison: " + operator);
+        };
+    }
+
+    /** Binary int comparisons: if_icmp* consumes two operands. */
+    private int intComparisonOpcode(BinaryExpression.Operator operator) {
+        return switch (operator) {
+            case LT -> 0xa1; // if_icmplt
+            case GE -> 0xa2; // if_icmpge
+            case GT -> 0xa3; // if_icmpgt
+            case LE -> 0xa4; // if_icmple
+            case EQ -> 0x9f; // if_icmpeq
+            case NE -> 0xa0; // if_icmpne
+            default -> throw new IllegalArgumentException("not a comparison: " + operator);
+        };
+    }
+
+    private boolean isComparison(BinaryExpression.Operator operator) {
+        return switch (operator) {
+            case LT, GT, LE, GE, EQ, NE -> true;
+            default -> false;
+        };
+    }
+
+    /** Emits the arithmetic/bitwise/shift opcode for the promotion type. */
+    private void emitBinaryOperation(BytecodeEmitter emitter,
+                                     io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator operator,
+                                     String promotion) {
+        switch (operator) {
+            case PLUS -> emitter.emitArithmetic(0x60, 0x61, 0x62, 0x63, promotion);
+            case MINUS -> emitter.emitArithmetic(0x64, 0x65, 0x66, 0x67, promotion);
+            case STAR -> emitter.emitArithmetic(0x68, 0x69, 0x6a, 0x6b, promotion);
+            case SLASH -> emitter.emitArithmetic(0x6c, 0x6d, 0x6e, 0x6f, promotion);
+            case PERCENT -> emitter.emitArithmetic(0x70, 0x71, 0x72, 0x73, promotion);
+            case AND -> emitter.emitArithmetic(0x7e, 0x7f, -1, -1, promotion);
+            case OR -> emitter.emitArithmetic(0x80, 0x81, -1, -1, promotion);
+            case XOR -> emitter.emitArithmetic(0x82, 0x83, -1, -1, promotion);
+            case SHL -> emitShift(emitter, 0x78, 0x79, promotion);
+            case SHR -> emitShift(emitter, 0x7a, 0x7b, promotion);
+            case USHR -> emitShift(emitter, 0x7c, 0x7d, promotion);
+        }
+    }
+
+    private void emitBinaryOperation(BytecodeEmitter emitter,
+                                     BinaryExpression.Operator operator, String promotion) {
+        switch (operator) {
+            case PLUS -> emitter.emitArithmetic(0x60, 0x61, 0x62, 0x63, promotion);
+            case MINUS -> emitter.emitArithmetic(0x64, 0x65, 0x66, 0x67, promotion);
+            case STAR -> emitter.emitArithmetic(0x68, 0x69, 0x6a, 0x6b, promotion);
+            case SLASH -> emitter.emitArithmetic(0x6c, 0x6d, 0x6e, 0x6f, promotion);
+            case PERCENT -> emitter.emitArithmetic(0x70, 0x71, 0x72, 0x73, promotion);
+            case AND -> emitter.emitArithmetic(0x7e, 0x7f, -1, -1, promotion);
+            case OR -> emitter.emitArithmetic(0x80, 0x81, -1, -1, promotion);
+            case XOR -> emitter.emitArithmetic(0x82, 0x83, -1, -1, promotion);
+            case SHL -> emitShift(emitter, 0x78, 0x79, promotion);
+            case SHR -> emitShift(emitter, 0x7a, 0x7b, promotion);
+            case USHR -> emitShift(emitter, 0x7c, 0x7d, promotion);
+            default -> internalError("binary operator " + operator + " is not arithmetic",
+                    null);
+        }
+    }
+
+    private void emitShift(BytecodeEmitter emitter, int intOpcode, int longOpcode, String promotion) {
+        // shifts: left operand determines type; right is int
+        if (promotion.equals("J")) {
+            emitter.emit(intOpcode + 1, "lshift");
+        } else {
+            emitter.emit(intOpcode, "ishift");
+        }
+    }
+
+    /** Promotion type of the binary operation from attribution. */
+    private String promotionTypeOf(BinaryExpression bin) {
+        TypeDescriptor result = typeOf(bin);
+        if (isStringType(result)) {
+            return result.descriptor();
+        }
+        if (isComparison(bin.operator())) {
+            // operands promote among themselves; result is boolean
+            String left = typeOf(bin.left()).descriptor();
+            String right = typeOf(bin.right()).descriptor();
+            if (left.equals("D") || right.equals("D")) {
+                return "D";
+            }
+            if (left.equals("F") || right.equals("F")) {
+                return "F";
+            }
+            if (left.equals("J") || right.equals("J")) {
+                return "J";
+            }
+            return "I";
+        }
+        return result.descriptor();
+    }
+
+    // ------------------------------------------------------------------
+    // Branch helpers
+
+    /** Emits a branch that skips when the boolean on the stack is false. */
+    private void emitBranchFalse(BytecodeEmitter emitter, BytecodeEmitter.Label target) {
+        emitter.emitBranch(0x99 /* ifeq */, target, 1, "if false -> skip");
+    }
+
+    /** Negates a boolean value in place: xor with 1. */
+    private void emitBranchFalseInPlace(BytecodeEmitter emitter) {
+        // NOT: xor the boolean with 1
+        emitter.emitIntConstant(1);
+        emitter.emitArithmetic(0x82, -1, -1, -1, "I");
+    }
+
+    // ------------------------------------------------------------------
+    // Conversions
+
+    /** Emits a widening/narrowing conversion between primitive descriptors. */
+    private void emitConversionTo(BytecodeEmitter emitter, TypeDescriptor from, String to) {
+        if (from == null || to == null) {
+            return;
+        }
+        String f = from.descriptor();
+        if (f.equals(to) || to.startsWith("L") || to.startsWith("[")
+                || f.startsWith("L") || f.startsWith("[")) {
+            return;
+        }
+        int opcode = conversionOpcode(f, to);
+        if (opcode != -1) {
+            emitter.emitConversion(opcode, to);
+        }
+    }
+
+    private int conversionOpcode(String from, String to) {
+        return switch (from + "->" + to) {
+            case "I->J" -> 0x85; // i2l
+            case "I->F" -> 0x86; // i2f
+            case "I->D" -> 0x87; // i2d
+            case "J->I" -> 0x88; // l2i
+            case "J->F" -> 0x89; // l2f
+            case "J->D" -> 0x8a; // l2d
+            case "F->I" -> 0x8b; // f2i
+            case "F->J" -> 0x8c; // f2l
+            case "F->D" -> 0x8d; // f2d
+            case "D->I" -> 0x8e; // d2i
+            case "D->J" -> 0x8f; // d2l
+            case "D->F" -> 0x90; // d2f
+            case "I->B" -> 0x91; // i2b
+            case "I->C" -> 0x92; // i2c
+            case "I->S" -> 0x93; // i2s
+            case "B->I", "S->I", "C->I" -> -1; // no opcode needed: verifier widens
+            case "B->J", "S->J", "C->J" -> 0x85; // widen to int first? bytecode uses i2l
+            case "B->F", "S->F", "C->F" -> 0x86;
+            case "B->D", "S->D", "C->D" -> 0x87;
+            default -> -1;
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Descriptors and helpers
+
     private String callDescriptor(MethodInvocationExpression call) {
         StringBuilder sb = new StringBuilder("(");
         for (Expression arg : call.arguments()) {
-            sb.append(typeDescriptorOf(arg).descriptor());
+            sb.append(typeOf(arg).descriptor());
         }
         sb.append(")");
-        sb.append(typeDescriptorOf(call).descriptor());
+        sb.append(typeOf(call).descriptor());
         return sb.toString();
     }
 
@@ -278,20 +1072,20 @@ public final class JvmBytecodeGenerator {
 
     private int methodAccessFlags(io.jocompiler.frontend.ast.MethodDeclaration method) {
         int flags = 0;
-        if (method.hasModifier(io.jocompiler.frontend.ast.Modifier.PUBLIC)) {
+        if (method.hasModifier(Modifier.PUBLIC)) {
             flags |= 0x0001;
         }
-        if (method.hasModifier(io.jocompiler.frontend.ast.Modifier.STATIC)) {
+        if (method.hasModifier(Modifier.STATIC)) {
             flags |= 0x0008;
         }
-        if (method.hasModifier(io.jocompiler.frontend.ast.Modifier.FINAL)) {
+        if (method.hasModifier(Modifier.FINAL)) {
             flags |= 0x0010;
         }
         return flags;
     }
 
     private String resolveOwner(Expression receiver) {
-        TypeDescriptor t = attribution.get(receiver);
+        TypeDescriptor t = typeOf(receiver);
         if (t == null || t.internalClassName() == null) {
             internalError("receiver has no class type", receiver.position());
             return "<error>";
@@ -299,7 +1093,10 @@ public final class JvmBytecodeGenerator {
         return t.internalClassName();
     }
 
-    private TypeDescriptor typeDescriptorOf(Expression expr) {
+    private TypeDescriptor typeOf(Expression expr) {
+        if (expr == null) {
+            return TypeDescriptor.OBJECT;
+        }
         TypeDescriptor t = attribution.get(expr);
         if (t == null) {
             internalError("expression was not attributed", expr.position());

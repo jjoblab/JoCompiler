@@ -524,7 +524,7 @@ public final class Lexer {
             case ']': pos++; return make(TokenType.RBRACKET, start, pos, null);
             case ',': pos++; return make(TokenType.COMMA, start, pos, null);
             case ';': pos++; return make(TokenType.SEMICOLON, start, pos, null);
-            case '~': pos++; return make(TokenType.NOT, start, pos, null);
+            case '~': pos++; return make(TokenType.BIT_NOT, start, pos, null);
             case '?': pos++; return make(TokenType.QUESTION, start, pos, null);
             case ':':
                 if (pos + 1 < source.length() && source.charAt(pos + 1) == ':') {

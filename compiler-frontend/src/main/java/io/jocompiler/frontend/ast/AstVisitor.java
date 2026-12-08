@@ -75,6 +75,12 @@ public interface AstVisitor<R, P> {
 
     R visitNewObjectExpression(NewObjectExpression node, P param);
 
+    R visitConditionalExpression(io.jocompiler.frontend.ast.expr.ConditionalExpression node, P param);
+
+    R visitCompoundAssignmentExpression(io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression node, P param);
+
+    R visitInstanceOfExpression(io.jocompiler.frontend.ast.expr.InstanceOfExpression node, P param);
+
     // Statements
     R visitBlockStatement(BlockStatement node, P param);
 
@@ -89,4 +95,10 @@ public interface AstVisitor<R, P> {
     R visitWhileStatement(WhileStatement node, P param);
 
     R visitForStatement(ForStatement node, P param);
+
+    R visitBreakStatement(io.jocompiler.frontend.ast.stmt.BreakStatement node, P param);
+
+    R visitContinueStatement(io.jocompiler.frontend.ast.stmt.ContinueStatement node, P param);
+
+    R visitSwitchStatement(io.jocompiler.frontend.ast.stmt.SwitchStatement node, P param);
 }

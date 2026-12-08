@@ -37,9 +37,11 @@ public final class ClassFileWriter {
         final int maxStack;
         final int maxLocals;
         final int[] lineNumberPairs; // [pc, line, pc, line, ...]
+        final byte[] stackMapTable; // attribute body (without name+length) or null
 
         MethodInfo(int accessFlags, String name, String descriptor,
-                   byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs) {
+                   byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs,
+                   byte[] stackMapTable) {
             this.accessFlags = accessFlags;
             this.name = name;
             this.descriptor = descriptor;
@@ -47,6 +49,7 @@ public final class ClassFileWriter {
             this.maxStack = maxStack;
             this.maxLocals = maxLocals;
             this.lineNumberPairs = lineNumberPairs;
+            this.stackMapTable = stackMapTable;
         }
     }
 
@@ -78,7 +81,15 @@ public final class ClassFileWriter {
     public void addMethod(int accessFlags, String name, String descriptor,
                           byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs) {
         methods.add(new MethodInfo(accessFlags, name, descriptor, code,
-                maxStack, maxLocals, lineNumberPairs));
+                maxStack, maxLocals, lineNumberPairs, null));
+    }
+
+    /** Adds a method with a pre-serialised StackMapTable attribute body. */
+    public void addMethod(int accessFlags, String name, String descriptor,
+                          byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs,
+                          byte[] stackMapTable) {
+        methods.add(new MethodInfo(accessFlags, name, descriptor, code,
+                maxStack, maxLocals, lineNumberPairs, stackMapTable));
     }
 
     /** Serialises the class file bytes. */
@@ -145,6 +156,9 @@ public final class ClassFileWriter {
         writeU2(codeAttr, 0); // exception table length
 
         int lineCount = m.lineNumberPairs.length / 2;
+        boolean hasStackMap = m.stackMapTable != null;
+        int attributeCount = (lineCount > 0 ? 1 : 0) + (hasStackMap ? 1 : 0);
+        writeU2(codeAttr, attributeCount);
         if (lineCount > 0) {
             ByteArrayOutputStream lineAttr = new ByteArrayOutputStream(16);
             writeU2(lineAttr, lineCount);
@@ -152,12 +166,14 @@ public final class ClassFileWriter {
                 writeU2(lineAttr, m.lineNumberPairs[i]);
                 writeU2(lineAttr, m.lineNumberPairs[i + 1]);
             }
-            writeU2(codeAttr, 1);
             writeU2(codeAttr, pool.utf8("LineNumberTable"));
             writeU4(codeAttr, 2 + 4 * lineCount);
             codeAttr.write(lineAttr.toByteArray(), 0, lineAttr.size());
-        } else {
-            writeU2(codeAttr, 0); // no code attributes
+        }
+        if (hasStackMap) {
+            writeU2(codeAttr, pool.utf8("StackMapTable"));
+            writeU4(codeAttr, m.stackMapTable.length);
+            codeAttr.write(m.stackMapTable, 0, m.stackMapTable.length);
         }
 
         writeU2(out, codeAttrName);

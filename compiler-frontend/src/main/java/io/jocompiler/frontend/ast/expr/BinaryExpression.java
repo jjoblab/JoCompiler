@@ -10,7 +10,7 @@ import io.jocompiler.frontend.ast.Expression;
 public final class BinaryExpression extends Expression {
     public enum Operator {
         PLUS, MINUS, STAR, SLASH, PERCENT,
-        EQ, NE, LT, GT, LE, GE,
+        EQ, NE, LT, GT, LE, GE, INSTANCEOF,
         AND, OR, XOR, SHL, SHR, USHR,
         LOGICAL_AND, LOGICAL_OR
     }

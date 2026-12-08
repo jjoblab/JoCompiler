@@ -5,33 +5,64 @@ import io.jocompiler.api.diagnostics.DiagnosticCategory;
 import io.jocompiler.api.diagnostics.DiagnosticCode;
 import io.jocompiler.api.diagnostics.DiagnosticReporter;
 import io.jocompiler.api.diagnostics.DiagnosticSeverity;
+import io.jocompiler.api.source.SourcePosition;
 import io.jocompiler.classpath.ClassMetadata;
 import io.jocompiler.classpath.ClasspathManager;
 import io.jocompiler.frontend.ast.CompilationUnit;
 import io.jocompiler.frontend.ast.Expression;
+import io.jocompiler.frontend.ast.Modifier;
+import io.jocompiler.frontend.ast.Statement;
+import io.jocompiler.frontend.ast.expr.AssignmentExpression;
 import io.jocompiler.frontend.ast.expr.BinaryExpression;
-import io.jocompiler.frontend.ast.expr.FieldAccessExpression;
+import io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression;
+import io.jocompiler.frontend.ast.expr.ConditionalExpression;
 import io.jocompiler.frontend.ast.expr.IdentifierExpression;
+import io.jocompiler.frontend.ast.expr.InstanceOfExpression;
 import io.jocompiler.frontend.ast.expr.MethodInvocationExpression;
-import io.jocompiler.frontend.ast.expr.StringLiteral;
+import io.jocompiler.frontend.ast.expr.UnaryExpression;
+import io.jocompiler.frontend.ast.stmt.BlockStatement;
+import io.jocompiler.frontend.ast.stmt.BreakStatement;
+import io.jocompiler.frontend.ast.stmt.ContinueStatement;
+import io.jocompiler.frontend.ast.stmt.ExpressionStatement;
+import io.jocompiler.frontend.ast.stmt.ForStatement;
+import io.jocompiler.frontend.ast.stmt.IfStatement;
+import io.jocompiler.frontend.ast.stmt.LocalVariableStatement;
+import io.jocompiler.frontend.ast.stmt.ReturnStatement;
+import io.jocompiler.frontend.ast.stmt.SwitchStatement;
+import io.jocompiler.frontend.ast.stmt.WhileStatement;
 
 import java.io.IOException;
 import java.io.UncheckedIOException;
+import java.util.ArrayList;
+import java.util.HashMap;
+import java.util.List;
+import java.util.Map;
 
 /**
- * M1 semantic analysis: attributes expressions to JVM type descriptors and
- * validates member access against classpath metadata.
+ * M2 semantic analysis: attribution of expressions to JVM type descriptors,
+ * local-variable scoping and definite assignment, numeric typing rules and
+ * member resolution against classpath metadata.
  *
- * <p>M1 scope: static field access on {@code java.lang.System}, method
- * calls on statically known receivers, string literals, and the
- * {@code main} entry-point signature. Other constructs are diagnosed as
- * unsupported rather than passed silently.</p>
+ * <p>Scope rules: each block opens a nested scope; the for-init variable
+ * lives in the loop scope; switch-case statements share the switch scope.
+ * A variable must be assigned before its value is read (statement-order
+ * definite assignment).</p>
  */
 public final class SemanticAnalyzer {
 
     private final ClasspathManager classpath;
     private final DiagnosticReporter diagnostics;
     private final String classInternalName;
+
+    /** Local slot allocation for the method under analysis. */
+    private int nextLocalSlot = 0;
+    private int maxLocals = 1;
+
+    /** Return type of the method under analysis (checked by return statements). */
+    private TypeDescriptor currentReturnType = TypeDescriptor.VOID;
+
+    /** Call-site metadata keyed by AST identity: resolved descriptor. */
+    private final Map<Object, TypeDescriptor> callDescriptors = new HashMap<>();
 
     public SemanticAnalyzer(ClasspathManager classpath, DiagnosticReporter diagnostics,
                             String classInternalName) {
@@ -46,72 +77,262 @@ public final class SemanticAnalyzer {
      */
     public boolean analyze(CompilationUnit unit, Attribution attribution) {
         if (unit.type() == null) {
-            // parse already failed; nothing to attribute.
-            return false;
+            return false; // parse already failed
         }
         boolean ok = true;
         for (var method : unit.type().methods()) {
             if (method.body() == null) {
                 continue;
             }
-            // verify main entry point when present
-            if (isMain(method.name(), method.parameters().size())) {
+            if ("main".equals(method.name()) && method.parameters().size() == 1) {
                 ok &= checkMainMethod(method);
             }
-            for (var stmt : method.body().statements()) {
-                if (stmt instanceof io.jocompiler.frontend.ast.stmt.ExpressionStatement es) {
-                    ok &= analyzeExpression(es.expression(), attribution);
-                }
+            nextLocalSlot = method.hasModifier(Modifier.STATIC) ? 0 : 1;
+            maxLocals = Math.max(1, nextLocalSlot);
+            Scope scope = new Scope(null);
+            for (var parameter : method.parameters()) {
+                TypeDescriptor type = sourceTypeToDescriptor(parameter.type().name(),
+                        parameter.type().arrayDimensions());
+                Scope.LocalVariable variable = new Scope.LocalVariable(parameter.name(),
+                        type, nextLocalSlot);
+                variable.markAssigned();
+                scope.declare(variable);
+                nextLocalSlot += variable.isTwoSlot() ? 2 : 1;
             }
-        }
-        return ok;
-    }
-
-    private boolean isMain(String name, int parameterCount) {
-        return "main".equals(name) && parameterCount == 1;
-    }
-
-    private boolean checkMainMethod(io.jocompiler.frontend.ast.MethodDeclaration method) {
-        boolean ok = true;
-        var returnType = method.returnType();
-        if (!"void".equals(returnType.name()) || returnType.arrayDimensions() != 0) {
-            error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                    "main must return void", returnType.position());
-            ok = false;
-        }
-        var parameter = method.parameters().get(0);
-        if (!"String".equals(parameter.type().name())
-                || parameter.type().arrayDimensions() != 1) {
-            error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                    "main must take String[] (found " + parameter.type().name()
-                            + " with " + parameter.type().arrayDimensions() + " array dimensions)",
-                    parameter.position());
-            ok = false;
-        }
-        if (!method.hasModifier(io.jocompiler.frontend.ast.Modifier.STATIC)
-                || !method.hasModifier(io.jocompiler.frontend.ast.Modifier.PUBLIC)) {
-            error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                    "main must be public static", method.position());
-            ok = false;
+            maxLocals = Math.max(maxLocals, nextLocalSlot);
+            currentReturnType = sourceTypeToDescriptor(method.returnType().name(),
+                    method.returnType().arrayDimensions());
+            ok &= analyzeBlock(method.body(), scope, attribution);
+            attribution.put("maxLocals:" + System.identityHashCode(method),
+                    new TypeDescriptor(String.valueOf(maxLocals)));
         }
         return ok;
     }
 
     // ------------------------------------------------------------------
-    // Expression attribution
+    // Statements
 
-    private boolean analyzeExpression(Expression expr, Attribution attribution) {
+    private boolean analyzeBlock(BlockStatement block, Scope scope, Attribution attribution) {
+        boolean ok = true;
+        Scope blockScope = new Scope(scope);
+        for (Statement stmt : block.statements()) {
+            ok &= analyzeStatement(stmt, blockScope, attribution);
+        }
+        return ok;
+    }
+
+    private boolean analyzeStatement(Statement stmt, Scope scope, Attribution attribution) {
+        if (stmt instanceof LocalVariableStatement local) {
+            TypeDescriptor type = sourceTypeToDescriptor(local.type().name(),
+                    local.type().arrayDimensions());
+            boolean ok = true;
+            for (var declarator : local.variables()) {
+                if (declarator.initializer() != null) {
+                    boolean initOk = analyzeExpression(declarator.initializer(), scope, attribution);
+                    TypeDescriptor initType = attribution.get(declarator.initializer());
+                    if (initOk && !isAssignable(type, initType)) {
+                        error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                                "cannot assign " + initType + " to " + type
+                                        + " for variable '" + declarator.name() + "'",
+                                declarator.position());
+                        ok = false;
+                    } else if (!initOk) {
+                        ok = false;
+                    }
+                }
+                Scope.LocalVariable variable = new Scope.LocalVariable(declarator.name(),
+                        type, nextLocalSlot);
+                if (declarator.initializer() != null) {
+                    variable.markAssigned();
+                }
+                nextLocalSlot += variable.isTwoSlot() ? 2 : 1;
+                maxLocals = Math.max(maxLocals, nextLocalSlot);
+                if (!scope.declare(variable)) {
+                    error(DiagnosticCode.SEM_UNDEFINED_SYMBOL,
+                            "duplicate local variable '" + declarator.name() + "'",
+                            declarator.position());
+                    ok = false;
+                }
+            }
+            return ok;
+        }
+        if (stmt instanceof ExpressionStatement es) {
+            return analyzeExpression(es.expression(), scope, attribution);
+        }
+        if (stmt instanceof IfStatement iff) {
+            boolean ok = analyzeExpression(iff.condition(), scope, attribution);
+            if (ok && !isBoolean(attribution.get(iff.condition()))) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "if condition must be boolean, found " + attribution.get(iff.condition()),
+                        iff.condition().position());
+                ok = false;
+            }
+            ok &= analyzeStatement(iff.thenBranch(), new Scope(scope), attribution);
+            if (iff.elseBranch() != null) {
+                ok &= analyzeStatement(iff.elseBranch(), new Scope(scope), attribution);
+            }
+            return ok;
+        }
+        if (stmt instanceof WhileStatement whiles) {
+            boolean ok = analyzeExpression(whiles.condition(), scope, attribution);
+            if (ok && !isBoolean(attribution.get(whiles.condition()))) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "while condition must be boolean, found "
+                                + attribution.get(whiles.condition()),
+                        whiles.condition().position());
+                ok = false;
+            }
+            ok &= analyzeStatement(whiles.body(), new Scope(scope), attribution);
+            return ok;
+        }
+        if (stmt instanceof ForStatement fors) {
+            Scope loopScope = new Scope(scope);
+            boolean ok = true;
+            if (fors.initializer() != null) {
+                ok &= analyzeStatement(fors.initializer(), loopScope, attribution);
+            }
+            if (fors.condition() != null) {
+                ok &= analyzeExpression(fors.condition(), loopScope, attribution);
+                if (ok && !isBoolean(attribution.get(fors.condition()))) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "for condition must be boolean", fors.condition().position());
+                    ok = false;
+                }
+            }
+            if (fors.update() != null) {
+                ok &= analyzeExpression(fors.update(), loopScope, attribution);
+            }
+            ok &= analyzeStatement(fors.body(), loopScope, attribution);
+            return ok;
+        }
+        if (stmt instanceof ReturnStatement ret) {
+            if (ret.value() == null) {
+                if (!currentReturnType.isVoid()) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "missing return value in method returning " + currentReturnType,
+                            ret.position());
+                    return false;
+                }
+                return true;
+            }
+            boolean ok = analyzeExpression(ret.value(), scope, attribution);
+            TypeDescriptor valueType = attribution.get(ret.value());
+            if (ok && !currentReturnType.isVoid() && !isAssignable(currentReturnType, valueType)) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "cannot return " + valueType + " from method returning " + currentReturnType,
+                        ret.position());
+                return false;
+            }
+            return ok;
+        }
+        if (stmt instanceof BlockStatement block) {
+            return analyzeBlock(block, scope, attribution);
+        }
+        if (stmt instanceof BreakStatement || stmt instanceof ContinueStatement) {
+            return true;
+        }
+        if (stmt instanceof SwitchStatement sw) {
+            return analyzeSwitch(sw, scope, attribution);
+        }
+        error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                "statement " + stmt.getClass().getSimpleName()
+                        + " is not supported in Milestone 2",
+                stmt.position());
+        return false;
+    }
+
+    private boolean analyzeSwitch(SwitchStatement sw, Scope scope, Attribution attribution) {
+        boolean ok = analyzeExpression(sw.selector(), scope, attribution);
+        TypeDescriptor selectorType = attribution.get(sw.selector());
+        if (!ok) {
+            return false;
+        }
+        if (selectorType == null
+                || (!isIntegral(selectorType) && !isStringType(selectorType))) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "switch selector must be int, byte, short, char or String (enums arrive in M6)",
+                    sw.selector().position());
+            return false;
+        }
+        // Cases share one scope for the whole switch block
+        Scope switchScope = new Scope(scope);
+        for (var c : sw.cases()) {
+            if (c.constant() != null) {
+                boolean constOk = analyzeExpression(c.constant(), switchScope, attribution);
+                TypeDescriptor constantType = attribution.get(c.constant());
+                if (constOk && selectorType != null
+                        && !isCaseLabelCompatible(selectorType, constantType)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "case label type " + constantType + " does not match selector "
+                                    + selectorType, c.constant().position());
+                    ok = false;
+                }
+            }
+            for (Statement s : c.statements()) {
+                ok &= analyzeStatement(s, switchScope, attribution);
+            }
+        }
+        return ok;
+    }
+
+    private boolean isCaseLabelCompatible(TypeDescriptor selector, TypeDescriptor label) {
+        if (isStringType(selector)) {
+            return isStringType(label);
+        }
+        return isIntegral(label) && isIntegral(selector);
+    }
+
+    // ------------------------------------------------------------------
+    // Expressions
+
+    private boolean analyzeExpression(Expression expr, Scope scope, Attribution attribution) {
         if (expr == null) {
             return true;
         }
-        if (expr instanceof StringLiteral sl) {
+        if (expr instanceof io.jocompiler.frontend.ast.expr.StringLiteral sl) {
             attribution.put(sl, TypeDescriptor.STRING);
             return true;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.IntLiteral lit) {
+            attribution.put(lit, TypeDescriptor.INT);
+            return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.LongLiteral lit) {
+            attribution.put(lit, TypeDescriptor.LONG);
+            return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.CharLiteral lit) {
+            attribution.put(lit, TypeDescriptor.CHAR);
+            return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.BooleanLiteral lit) {
+            attribution.put(lit, TypeDescriptor.BOOLEAN);
+            return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.DoubleLiteral lit) {
+            attribution.put(lit, TypeDescriptor.DOUBLE);
+            return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.FloatLiteral lit) {
+            attribution.put(lit, TypeDescriptor.FLOAT);
+            return true;
+        }
         if (expr instanceof IdentifierExpression id) {
-            // Qualified-name resolution: a bare identifier that names a class
-            // reachable from the java.lang default import resolves to that
-            // class — exactly what "System" in System.out.println is.
+            // 1) local variable
+            Scope.LocalVariable variable = scope.lookup(id.name());
+            if (variable != null) {
+                if (!variable.isAssigned()) {
+                    error(DiagnosticCode.SEM_UNDEFINED_SYMBOL,
+                            "variable '" + id.name() + "' might not have been initialized",
+                            id.position());
+                    return false;
+                }
+                attribution.put(id, variable.type());
+                attribution.put("slot:" + System.identityHashCode(id),
+                        new TypeDescriptor(String.valueOf(variable.slot())));
+                return true;
+            }
+            // 2) class of the java.lang default import (System...)
             String candidate = "java/lang/" + id.name();
             ClassMetadata cls = lookup(candidate);
             if (cls != null) {
@@ -119,47 +340,380 @@ public final class SemanticAnalyzer {
                 return true;
             }
             error(DiagnosticCode.SEM_UNDEFINED_SYMBOL,
-                    "identifier '" + id.name() + "' cannot be resolved in Milestone 1 "
-                            + "(locals are planned for M2, fields and this for M3)",
-                    id.position());
+                    "identifier '" + id.name() + "' cannot be resolved", id.position());
             return false;
         }
-        if (expr instanceof FieldAccessExpression fa) {
-            return analyzeFieldAccess(fa, attribution);
-        }
-        if (expr instanceof MethodInvocationExpression call) {
-            return analyzeMethodCall(call, attribution);
-        }
-        if (expr instanceof BinaryExpression bin) {
-            // M1: string concatenation only (arithmetic arrives in M2)
-            if (bin.operator() == BinaryExpression.Operator.PLUS) {
-                boolean leftOk = analyzeExpression(bin.left(), attribution);
-                boolean rightOk = analyzeExpression(bin.right(), attribution);
-                TypeDescriptor left = attribution.get(bin.left());
-                TypeDescriptor right = attribution.get(bin.right());
-                if (leftOk && rightOk && TypeDescriptor.STRING.equals(left)) {
-                    // String + anything: String (right side must still be valid).
-                    attribution.put(bin, TypeDescriptor.STRING);
-                    return true;
-                }
-                error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                        "arithmetic operands are not supported in Milestone 1 "
-                                + "(numeric expressions are planned for M2)", bin.position());
+        if (expr instanceof AssignmentExpression assign) {
+            boolean targetOk = analyzeExpression(assign.target(), scope, attribution);
+            boolean valueOk = analyzeExpression(assign.value(), scope, attribution);
+            if (!targetOk || !valueOk) {
                 return false;
             }
-            error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "operator " + bin.operator() + " is not supported in Milestone 1 "
-                            + "(arithmetic arrives in M2)", bin.position());
-            return false;
+            TypeDescriptor target = attribution.get(assign.target());
+            TypeDescriptor valueType = attribution.get(assign.value());
+            if (target == null) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH, "invalid assignment target",
+                        assign.position());
+                return false;
+            }
+            if (!isAssignable(target, valueType)) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "cannot assign " + valueType + " to " + target, assign.position());
+                return false;
+            }
+            if (assign.target() instanceof IdentifierExpression id) {
+                Scope.LocalVariable variable = scope.lookup(id.name());
+                if (variable != null) {
+                    variable.markAssigned();
+                }
+            }
+            attribution.put(assign, target);
+            return true;
+        }
+        if (expr instanceof CompoundAssignmentExpression assign) {
+            boolean targetOk = analyzeExpression(assign.target(), scope, attribution);
+            boolean valueOk = analyzeExpression(assign.value(), scope, attribution);
+            if (!targetOk || !valueOk) {
+                return false;
+            }
+            TypeDescriptor target = attribution.get(assign.target());
+            TypeDescriptor valueType = attribution.get(assign.value());
+            if (target != null && !isNumeric(target)) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "compound assignment requires numeric target, found " + target,
+                        assign.position());
+                return false;
+            }
+            if (valueType != null && !isNumeric(valueType)) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "compound assignment requires numeric value, found " + valueType,
+                        assign.position());
+                return false;
+            }
+            if (assign.target() instanceof IdentifierExpression id) {
+                Scope.LocalVariable variable = scope.lookup(id.name());
+                if (variable != null) {
+                    variable.markAssigned();
+                }
+            }
+            attribution.put(assign, target);
+            return true;
+        }
+        if (expr instanceof ConditionalExpression cond) {
+            boolean ok = analyzeExpression(cond.condition(), scope, attribution);
+            if (ok && !isBoolean(attribution.get(cond.condition()))) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "conditional condition must be boolean", cond.condition().position());
+                ok = false;
+            }
+            ok &= analyzeExpression(cond.thenValue(), scope, attribution);
+            ok &= analyzeExpression(cond.elseValue(), scope, attribution);
+            TypeDescriptor thenType = attribution.get(cond.thenValue());
+            TypeDescriptor elseType = attribution.get(cond.elseValue());
+            if (!ok) {
+                return false;
+            }
+            if (thenType == null || elseType == null) {
+                return false;
+            }
+            if (thenType.equals(elseType)) {
+                attribution.put(cond, thenType);
+            } else if (isNumeric(thenType) && isNumeric(elseType)) {
+                attribution.put(cond, binaryNumericPromotion(thenType, elseType));
+            } else if (isAssignable(thenType, elseType)) {
+                attribution.put(cond, thenType);
+            } else if (isAssignable(elseType, thenType)) {
+                attribution.put(cond, elseType);
+            } else {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "incompatible conditional branches " + thenType + " and " + elseType,
+                        cond.position());
+                return false;
+            }
+            return true;
+        }
+        if (expr instanceof InstanceOfExpression io) {
+            boolean ok = analyzeExpression(io.operand(), scope, attribution);
+            TypeDescriptor operandType = attribution.get(io.operand());
+            if (ok && operandType != null && !operandType.isReference()) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "instanceof operand must be a reference type", io.position());
+                return false;
+            }
+            if (io.bindingName() != null) {
+                error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        "type patterns are not supported in Milestone 2 (planned: M6)",
+                        io.position());
+                return false;
+            }
+            attribution.put(io, TypeDescriptor.BOOLEAN);
+            return ok;
+        }
+        if (expr instanceof UnaryExpression unary) {
+            return analyzeUnary(unary, scope, attribution);
+        }
+        if (expr instanceof BinaryExpression bin) {
+            return analyzeBinary(bin, scope, attribution);
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa) {
+            return analyzeFieldAccess(fa, scope, attribution);
+        }
+        if (expr instanceof MethodInvocationExpression call) {
+            return analyzeMethodCall(call, scope, attribution);
         }
         error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                "expression " + expr.getClass().getSimpleName() + " is not supported in Milestone 1",
+                "expression " + expr.getClass().getSimpleName()
+                        + " is not supported in Milestone 2",
                 expr.position());
         return false;
     }
 
-    private boolean analyzeFieldAccess(FieldAccessExpression fa, Attribution attribution) {
-        boolean ok = analyzeExpression(fa.receiver(), attribution);
+    // ------------------------------------------------------------------
+    // Unary and binary numeric typing
+
+    private boolean analyzeUnary(UnaryExpression unary, Scope scope, Attribution attribution) {
+        boolean ok = analyzeExpression(unary.operand(), scope, attribution);
+        TypeDescriptor operand = attribution.get(unary.operand());
+        if (!ok || operand == null) {
+            return false;
+        }
+        switch (unary.operator()) {
+            case NOT -> {
+                if (!isBoolean(operand)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "operator '!' requires boolean, found " + operand,
+                            unary.position());
+                    return false;
+                }
+                attribution.put(unary, TypeDescriptor.BOOLEAN);
+            }
+            case MINUS, PLUS -> {
+                if (!isNumeric(operand)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "unary " + unary.operator() + " requires numeric operand, found "
+                                    + operand, unary.position());
+                    return false;
+                }
+                attribution.put(unary, unaryNumericPromotion(operand));
+            }
+            case BIT_NOT -> {
+                if (!isIntegral(operand)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "operator '~' requires integral operand, found " + operand,
+                            unary.position());
+                    return false;
+                }
+                attribution.put(unary, unaryNumericPromotion(operand));
+            }
+            case PREFIX_INCREMENT, PREFIX_DECREMENT,
+                    POSTFIX_INCREMENT, POSTFIX_DECREMENT -> {
+                if (!isIntegral(operand)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "operator '++'/'--' requires an integral variable, found " + operand,
+                            unary.position());
+                    return false;
+                }
+                attribution.put(unary, unaryNumericPromotion(operand));
+            }
+        }
+        return true;
+    }
+
+    private boolean analyzeBinary(BinaryExpression bin, Scope scope, Attribution attribution) {
+        boolean leftOk = analyzeExpression(bin.left(), scope, attribution);
+        boolean rightOk = analyzeExpression(bin.right(), scope, attribution);
+        TypeDescriptor left = attribution.get(bin.left());
+        TypeDescriptor right = attribution.get(bin.right());
+        if (!leftOk || !rightOk || left == null || right == null) {
+            return false;
+        }
+        switch (bin.operator()) {
+            case PLUS -> {
+                if (isStringType(left) || isStringType(right)) {
+                    attribution.put(bin, TypeDescriptor.STRING);
+                    return true;
+                }
+                if (!isNumeric(left) || !isNumeric(right)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "operator '+' requires two numbers or a String, found "
+                                    + left + " and " + right, bin.position());
+                    return false;
+                }
+                attribution.put(bin, binaryNumericPromotion(left, right));
+                return true;
+            }
+            case MINUS, STAR, SLASH, PERCENT -> {
+                if (!isNumeric(left) || !isNumeric(right)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "operator '" + bin.operator() + "' requires numeric operands, found "
+                                    + left + " and " + right, bin.position());
+                    return false;
+                }
+                attribution.put(bin, binaryNumericPromotion(left, right));
+                return true;
+            }
+            case LT, GT, LE, GE -> {
+                if (!isNumeric(left) || !isNumeric(right)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "comparison requires numeric operands, found " + left + " and " + right,
+                            bin.position());
+                    return false;
+                }
+                attribution.put(bin, TypeDescriptor.BOOLEAN);
+                return true;
+            }
+            case EQ, NE -> {
+                if ((isNumeric(left) && isNumeric(right))
+                        || (isBoolean(left) && isBoolean(right))
+                        || (left.isReference() && right.isReference())) {
+                    attribution.put(bin, TypeDescriptor.BOOLEAN);
+                    return true;
+                }
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "cannot compare " + left + " with " + right, bin.position());
+                return false;
+            }
+            case AND, OR, XOR -> {
+                if (!isIntegral(left) || !isIntegral(right)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "bitwise operator requires integral operands, found "
+                                    + left + " and " + right, bin.position());
+                    return false;
+                }
+                attribution.put(bin, binaryNumericPromotion(left, right));
+                return true;
+            }
+            case SHL, SHR, USHR -> {
+                if (!isIntegral(left) || !isIntegral(right)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "shift operator requires integral operands, found "
+                                    + left + " and " + right, bin.position());
+                    return false;
+                }
+                // result type: promoted left operand
+                attribution.put(bin, unaryNumericPromotion(left));
+                return true;
+            }
+            case LOGICAL_AND, LOGICAL_OR -> {
+                if (!isBoolean(left) || !isBoolean(right)) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "operator '&&'/'||' requires boolean operands, found "
+                                    + left + " and " + right, bin.position());
+                    return false;
+                }
+                attribution.put(bin, TypeDescriptor.BOOLEAN);
+                return true;
+            }
+            case INSTANCEOF -> {
+                error(DiagnosticCode.INTERNAL_ERROR,
+                        "instanceof is parsed as a postfix expression; binary path reached",
+                        bin.position());
+                return false;
+            }
+        }
+        return false;
+    }
+
+    // ------------------------------------------------------------------
+    // Numeric promotion rules
+
+    /** Unary numeric promotion (JLS 5.6.1). */
+    private TypeDescriptor unaryNumericPromotion(TypeDescriptor type) {
+        return switch (type.descriptor()) {
+            case "B", "S", "C", "I" -> TypeDescriptor.INT;
+            case "J" -> TypeDescriptor.LONG;
+            case "F" -> TypeDescriptor.FLOAT;
+            case "D" -> TypeDescriptor.DOUBLE;
+            default -> type;
+        };
+    }
+
+    /** Binary numeric promotion (JLS 5.6.2). */
+    private TypeDescriptor binaryNumericPromotion(TypeDescriptor left, TypeDescriptor right) {
+        String l = left.descriptor();
+        String r = right.descriptor();
+        if ("D".equals(l) || "D".equals(r)) {
+            return TypeDescriptor.DOUBLE;
+        }
+        if ("F".equals(l) || "F".equals(r)) {
+            return TypeDescriptor.FLOAT;
+        }
+        if ("J".equals(l) || "J".equals(r)) {
+            return TypeDescriptor.LONG;
+        }
+        return TypeDescriptor.INT;
+    }
+
+    // ------------------------------------------------------------------
+    // Type predicates and assignability
+
+    private boolean isNumeric(TypeDescriptor t) {
+        if (t == null) {
+            return false;
+        }
+        return switch (t.descriptor()) {
+            case "B", "S", "I", "J", "F", "D", "C" -> true;
+            default -> false;
+        };
+    }
+
+    private boolean isIntegral(TypeDescriptor t) {
+        if (t == null) {
+            return false;
+        }
+        return switch (t.descriptor()) {
+            case "B", "S", "I", "J", "C" -> true;
+            default -> false;
+        };
+    }
+
+    private boolean isBoolean(TypeDescriptor t) {
+        return t != null && "Z".equals(t.descriptor());
+    }
+
+    private boolean isStringType(TypeDescriptor t) {
+        return t != null && "Ljava/lang/String;".equals(t.descriptor());
+    }
+
+    /**
+     * Widening primitive conversion and reference assignability (identical
+     * descriptors for M2; subtyping arrives with the inheritance milestone).
+     */
+    private boolean isAssignable(TypeDescriptor target, TypeDescriptor value) {
+        if (target == null || value == null) {
+            return false;
+        }
+        if (target.equals(value)) {
+            return true;
+        }
+        String t = target.descriptor();
+        String v = value.descriptor();
+        boolean tPrimitive = t.length() == 1 && t.charAt(0) != 'L' && t.charAt(0) != '[';
+        boolean vPrimitive = v.length() == 1 && v.charAt(0) != 'L' && v.charAt(0) != '[';
+        if (tPrimitive && vPrimitive) {
+            return rankOf(t) >= rankOf(v);
+        }
+        return target.descriptor().equals(value.descriptor());
+    }
+
+    private int rankOf(String descriptor) {
+        return switch (descriptor) {
+            case "B" -> 1;
+            case "S", "C" -> 2;
+            case "I" -> 3;
+            case "J" -> 4;
+            case "F" -> 5;
+            case "D" -> 6;
+            default -> 0;
+        };
+    }
+
+    // ------------------------------------------------------------------
+    // Field access / method calls
+
+    private boolean analyzeFieldAccess(io.jocompiler.frontend.ast.expr.FieldAccessExpression fa,
+                                       Scope scope, Attribution attribution) {
+        boolean ok = analyzeExpression(fa.receiver(), scope, attribution);
         if (!ok) {
             return false;
         }
@@ -187,21 +741,20 @@ public final class SemanticAnalyzer {
                     "field '" + fa.name() + "' in " + owner + " is not visible", fa.position());
             return false;
         }
-        TypeDescriptor fieldType = fieldTypeOf(field);
-        attribution.put(fa, fieldType);
+        attribution.put(fa, new TypeDescriptor(field.descriptor()));
         return true;
     }
 
-    private TypeDescriptor fieldTypeOf(ClassMetadata.Member field) {
-        return new TypeDescriptor(field.descriptor());
-    }
-
-    private boolean analyzeMethodCall(MethodInvocationExpression call, Attribution attribution) {
-        boolean ok = analyzeExpression(call.receiver(), attribution);
-        if (!ok || call.receiver() == null) {
+    private boolean analyzeMethodCall(MethodInvocationExpression call, Scope scope,
+                                      Attribution attribution) {
+        if (call.receiver() == null) {
             error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
                     "unqualified method calls require 'this' (not supported before M3)",
                     call.position());
+            return false;
+        }
+        boolean ok = analyzeExpression(call.receiver(), scope, attribution);
+        if (!ok) {
             return false;
         }
         TypeDescriptor receiverType = attribution.get(call.receiver());
@@ -217,10 +770,9 @@ public final class SemanticAnalyzer {
                     "class " + owner + " is not on the classpath", call.position());
             return false;
         }
-        // Argument types must all be attributed first.
         StringBuilder methodDescriptor = new StringBuilder("(");
         for (Expression arg : call.arguments()) {
-            boolean argOk = analyzeExpression(arg, attribution);
+            boolean argOk = analyzeExpression(arg, scope, attribution);
             if (!argOk) {
                 return false;
             }
@@ -233,33 +785,47 @@ public final class SemanticAnalyzer {
             methodDescriptor.append(argType.descriptor());
         }
         methodDescriptor.append(")");
-        // Overload resolution: exact match first, then by name with one arg of
-        // assignable type (java.lang.Object for any reference argument).
-        ClassMetadata.Member exact = ownerClass.findMethod(call.name(), methodDescriptor + "V");
-        if (exact == null) {
-            exact = findFlexibleMatch(ownerClass, call.name(), methodDescriptor.toString(),
-                    call, attribution);
-        }
-        if (exact == null) {
+
+        ClassMetadata.Member method = resolveMethod(ownerClass, call.name(),
+                methodDescriptor.toString(), call, attribution);
+        if (method == null) {
             error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
-                    "no method '" + call.name() + "' with descriptor (" + methodDescriptor + ") in "
-                            + owner, call.position());
+                    "no method '" + call.name() + "' applicable for (" + methodDescriptor
+                            + ") in " + owner, call.position());
             return false;
         }
-        if (!exact.isPublic() && !owner.equals(classInternalName)) {
+        if (!method.isPublic() && !owner.equals(classInternalName)) {
             error(DiagnosticCode.SEM_TYPE_MISMATCH,
                     "method '" + call.name() + "' in " + owner + " is not visible", call.position());
             return false;
         }
-        String returnDescriptor = methodReturnDescriptor(exact.descriptor());
+        String returnDescriptor = methodReturnDescriptor(method.descriptor());
         attribution.put(call, new TypeDescriptor(returnDescriptor));
+        callDescriptors.put(call, new TypeDescriptor(method.descriptor()));
+        attribution.put("callDescriptor:" + System.identityHashCode(call),
+                new TypeDescriptor(method.descriptor()));
         return true;
     }
 
     /**
-     * Flexible matching: a method whose single parameter is
-     * java.lang.Object accepts the attributed argument type.
+     * Method resolution: exact descriptor, then java.lang.Object fallback
+     * for one reference argument, then per-argument numeric widening
+     * (M2 subset of JLS strict invocation).
      */
+    private ClassMetadata.Member resolveMethod(ClassMetadata owner, String name,
+                                               String argsDescriptor,
+                                               MethodInvocationExpression call,
+                                               Attribution attribution) {
+        ClassMetadata.Member method = owner.findMethod(name, argsDescriptor + "V");
+        if (method == null) {
+            method = findFlexibleMatch(owner, name, argsDescriptor, call, attribution);
+        }
+        if (method == null) {
+            method = findWideningMatch(owner, name, argsDescriptor, call, attribution);
+        }
+        return method;
+    }
+
     private ClassMetadata.Member findFlexibleMatch(ClassMetadata owner, String name,
                                                    String argsDescriptor,
                                                    MethodInvocationExpression call,
@@ -279,12 +845,47 @@ public final class SemanticAnalyzer {
         return null;
     }
 
+    private ClassMetadata.Member findWideningMatch(ClassMetadata owner, String name,
+                                                   String argsDescriptor,
+                                                   MethodInvocationExpression call,
+                                                   Attribution attribution) {
+        List<ClassMetadata.Member> candidates = new ArrayList<>();
+        for (ClassMetadata.Member m : owner.methods()) {
+            if (!m.name().equals(name)) {
+                continue;
+            }
+            String params = methodParametersDescriptor(m.descriptor());
+            if (params.length() != argsDescriptor.length()) {
+                continue;
+            }
+            boolean matches = true;
+            for (int i = 1; i < params.length() - 1 && matches; i++) {
+                // i walks inside the parens only (position 0 is '(')
+                char want = params.charAt(i);
+                char have = argsDescriptor.charAt(i);
+                if (want == have) {
+                    continue;
+                }
+                if (want == 'L' || want == '[' || have == 'L' || have == '[') {
+                    matches = false;
+                    break;
+                }
+                if (rankOf(String.valueOf(want)) < rankOf(String.valueOf(have))) {
+                    matches = false;
+                }
+            }
+            if (matches) {
+                candidates.add(m);
+            }
+        }
+        return candidates.size() == 1 ? candidates.get(0) : null;
+    }
+
     private boolean isReferenceArg(Expression arg, Attribution attribution) {
         TypeDescriptor t = attribution.get(arg);
         return t != null && t.isReference();
     }
 
-    /** Parameter part of a method descriptor, including parentheses. */
     private String methodParametersDescriptor(String descriptor) {
         int end = descriptor.indexOf(')');
         return descriptor.substring(0, end + 1);
@@ -295,6 +896,31 @@ public final class SemanticAnalyzer {
         return descriptor.substring(end + 1);
     }
 
+    // ------------------------------------------------------------------
+    // Helpers
+
+    private TypeDescriptor sourceTypeToDescriptor(String name, int dims) {
+        TypeDescriptor base = switch (name) {
+            case "void" -> TypeDescriptor.VOID;
+            case "int" -> TypeDescriptor.INT;
+            case "long" -> TypeDescriptor.LONG;
+            case "float" -> TypeDescriptor.FLOAT;
+            case "double" -> TypeDescriptor.DOUBLE;
+            case "boolean" -> TypeDescriptor.BOOLEAN;
+            case "byte" -> TypeDescriptor.BYTE;
+            case "short" -> TypeDescriptor.SHORT;
+            case "char" -> TypeDescriptor.CHAR;
+            case "String" -> TypeDescriptor.STRING;
+            case "Object" -> TypeDescriptor.OBJECT;
+            default -> TypeDescriptor.ofClass(name.replace('.', '/'));
+        };
+        TypeDescriptor result = base;
+        for (int i = 0; i < dims; i++) {
+            result = TypeDescriptor.arrayOf(result);
+        }
+        return result;
+    }
+
     private ClassMetadata lookup(String internalName) {
         try {
             return classpath.lookup(internalName);
@@ -303,7 +929,31 @@ public final class SemanticAnalyzer {
         }
     }
 
-    private void error(DiagnosticCode code, String message, io.jocompiler.api.source.SourcePosition position) {
+    private boolean checkMainMethod(io.jocompiler.frontend.ast.MethodDeclaration method) {
+        boolean ok = true;
+        var returnType = method.returnType();
+        if (!"void".equals(returnType.name()) || returnType.arrayDimensions() != 0) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH, "main must return void",
+                    returnType.position());
+            ok = false;
+        }
+        var parameter = method.parameters().get(0);
+        if (!"String".equals(parameter.type().name())
+                || parameter.type().arrayDimensions() != 1) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "main must take String[] (found " + parameter.type().name() + ")",
+                    parameter.position());
+            ok = false;
+        }
+        if (!method.hasModifier(Modifier.STATIC) || !method.hasModifier(Modifier.PUBLIC)) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH, "main must be public static",
+                    method.position());
+            ok = false;
+        }
+        return ok;
+    }
+
+    private void error(DiagnosticCode code, String message, SourcePosition position) {
         diagnostics.report(Diagnostic.of(DiagnosticSeverity.ERROR, DiagnosticCategory.SEMANTIC,
                 code, message, position));
     }

@@ -435,11 +435,27 @@ public final class Parser {
                 out.add(new ReturnStatement(start, value));
                 return;
             }
-            case ASSERT, SYNCHRONIZED, TRY, SWITCH, THROW: {
+            case ASSERT, SYNCHRONIZED, TRY, THROW: {
                 error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                        "assert/try/switch/throw/synchronized are not supported in Milestone 1 (planned: M2-M4)",
+                        "assert/try/throw/synchronized are not supported in Milestone 2 (planned: M4)",
                         current());
                 synchronizeToStatement();
+                return;
+            }
+            case BREAK: {
+                take();
+                expect(TokenType.SEMICOLON);
+                out.add(new io.jocompiler.frontend.ast.stmt.BreakStatement(start));
+                return;
+            }
+            case CONTINUE: {
+                take();
+                expect(TokenType.SEMICOLON);
+                out.add(new io.jocompiler.frontend.ast.stmt.ContinueStatement(start));
+                return;
+            }
+            case SWITCH: {
+                out.add(parseSwitchStatement());
                 return;
             }
             case FINAL: {
@@ -472,6 +488,49 @@ public final class Parser {
             return out.get(0);
         }
         return new BlockStatement(current().position(), out);
+    }
+
+    /**
+     * Classic switch: {@code switch (sel) { case C1: ... break; default: ... }}.
+     * Case labels are constant expressions; fall-through preserved.
+     */
+    private Statement parseSwitchStatement() {
+        SourcePosition start = current().position();
+        expect(TokenType.SWITCH);
+        expect(TokenType.LPAREN);
+        Expression selector = parseExpression();
+        expect(TokenType.RPAREN);
+        expect(TokenType.LBRACE);
+        List<io.jocompiler.frontend.ast.stmt.SwitchStatement.SwitchCase> cases = new ArrayList<>();
+        while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+            boolean isDefault = false;
+            io.jocompiler.frontend.ast.Expression constant = null;
+            if (peek() == TokenType.CASE) {
+                take();
+                constant = parseExpression();
+            } else if (peek() == TokenType.DEFAULT) {
+                take();
+                isDefault = true;
+            } else {
+                error(DiagnosticCode.PARSE_EXPECTED, "expected 'case' or 'default'", current());
+                // recover: skip to next case-like token
+                while (peek() != TokenType.CASE && peek() != TokenType.DEFAULT
+                        && peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+                    take();
+                }
+                continue;
+            }
+            expect(TokenType.COLON);
+            List<Statement> body = new ArrayList<>();
+            while (peek() != TokenType.CASE && peek() != TokenType.DEFAULT
+                    && peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+                parseStatement(body);
+            }
+            cases.add(new io.jocompiler.frontend.ast.stmt.SwitchStatement.SwitchCase(
+                    isDefault ? null : constant, body));
+        }
+        expect(TokenType.RBRACE);
+        return new io.jocompiler.frontend.ast.stmt.SwitchStatement(start, selector, cases);
     }
 
     private LocalVariableStatement parseLocalVariableStatement(List<Modifier> modifiers) {
@@ -578,7 +637,7 @@ public final class Parser {
     }
 
     // ==================================================================
-    // Expressions (precedence climbing)
+    // Expressions (precedence climbing, JLS 15.2 levels)
 
     public Expression parseExpression() {
         return parseAssignment();
@@ -591,38 +650,43 @@ public final class Parser {
             Expression value = parseAssignment();
             return new AssignmentExpression(left.position(), left, value);
         }
-        // compound assignments are recorded for the semantic phase to reject
-        // in M1 with an explicit diagnostic (planned: M2 lowering)
-        if (isCompoundAssign(peek())) {
-            SourcePosition at = current().position();
-            error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "compound assignment is not supported in Milestone 1 (planned: M2)", current());
+        io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator compound =
+                compoundOperator(peek());
+        if (compound != null) {
             take();
-            parseAssignment();
-            return left;
+            Expression value = parseAssignment();
+            return new io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression(
+                    left.position(), compound, left, value);
         }
         return left;
     }
 
-    private boolean isCompoundAssign(TokenType t) {
+    private io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator compoundOperator(TokenType t) {
         return switch (t) {
-            case PLUS_ASG, MINUS_ASG, STAR_ASG, SLASH_ASG, PERCENT_ASG,
-                    AND_ASG, OR_ASG, XOR_ASG, SHL_ASG, SHR_ASG, USHR_ASG -> true;
-            default -> false;
+            case PLUS_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.PLUS;
+            case MINUS_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.MINUS;
+            case STAR_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.STAR;
+            case SLASH_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.SLASH;
+            case PERCENT_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.PERCENT;
+            case AND_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.AND;
+            case OR_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.OR;
+            case XOR_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.XOR;
+            case SHL_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.SHL;
+            case SHR_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.SHR;
+            case USHR_ASG -> io.jocompiler.frontend.ast.expr.CompoundAssignmentExpression.Operator.USHR;
+            default -> null;
         };
     }
 
     private Expression parseConditional() {
         Expression condition = parseBinary(0);
         if (peek() == TokenType.QUESTION) {
-            SourcePosition at = current().position();
-            error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "the conditional operator '?:' is not supported in Milestone 1 (planned: M2)", current());
             take();
-            parseAssignment();
+            Expression thenValue = parseExpression();
             expect(TokenType.COLON);
-            parseAssignment();
-            return condition;
+            Expression elseValue = parseAssignment();
+            return new io.jocompiler.frontend.ast.expr.ConditionalExpression(
+                    condition.position(), condition, thenValue, elseValue);
         }
         return condition;
     }
@@ -657,6 +721,7 @@ public final class Parser {
             case GT -> BinaryExpression.Operator.GT;
             case LE -> BinaryExpression.Operator.LE;
             case GE -> BinaryExpression.Operator.GE;
+            case INSTANCEOF -> BinaryExpression.Operator.INSTANCEOF;
             case AND -> BinaryExpression.Operator.AND;
             case OR -> BinaryExpression.Operator.OR;
             case XOR -> BinaryExpression.Operator.XOR;
@@ -670,15 +735,18 @@ public final class Parser {
     }
 
     private int precedenceOf(BinaryExpression.Operator op) {
+        // JLS 15.2 binary operator precedence, lowest to highest.
         return switch (op) {
-            case LOGICAL_OR -> 1;
-            case LOGICAL_AND -> 2;
-            case EQ, NE -> 3;
-            case LT, GT, LE, GE -> 4;
-            case SHL, SHR, USHR -> 5;
-            case PLUS, MINUS -> 6;
-            case STAR, SLASH, PERCENT -> 7;
-            case AND, OR, XOR -> 8;
+            case LOGICAL_OR -> 1;   // ||
+            case LOGICAL_AND -> 2;  // &&
+            case OR -> 3;           // |  (bitwise inclusive or)
+            case XOR -> 4;          // ^
+            case AND -> 5;          // &
+            case EQ, NE -> 6;       // == !=
+            case LT, GT, LE, GE, INSTANCEOF -> 7; // relational
+            case SHL, SHR, USHR -> 8;  // << >> >>>
+            case PLUS, MINUS -> 9;      // additive
+            case STAR, SLASH, PERCENT -> 10; // multiplicative
         };
     }
 
@@ -698,7 +766,7 @@ public final class Parser {
                 take();
                 return new UnaryExpression(at, UnaryExpression.Operator.NOT, parseUnary(), false);
             }
-            case XOR: {
+            case BIT_NOT: {
                 SourcePosition at = current().position();
                 take();
                 return new UnaryExpression(at, UnaryExpression.Operator.BIT_NOT, parseUnary(), false);
@@ -756,6 +824,17 @@ public final class Parser {
                     take();
                     primary = new UnaryExpression(primary.position(),
                             UnaryExpression.Operator.POSTFIX_DECREMENT, primary, true);
+                    continue;
+                }
+                case INSTANCEOF: {
+                    take();
+                    TypeReference type = parseTypeReference();
+                    String binding = null;
+                    if (peek() == TokenType.IDENTIFIER) {
+                        binding = take().text();
+                    }
+                    primary = new io.jocompiler.frontend.ast.expr.InstanceOfExpression(
+                            primary.position(), primary, type, binding);
                     continue;
                 }
                 default:

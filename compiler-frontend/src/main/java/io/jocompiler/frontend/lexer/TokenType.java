@@ -35,7 +35,7 @@ public enum TokenType {
     PLUS, MINUS, STAR, SLASH, PERCENT,          // + - * / %
     PLUS_ASG, MINUS_ASG, STAR_ASG, SLASH_ASG, PERCENT_ASG, // += -= *= /= %=
     EQ, NE, LT, GT, LE, GE,                     // == != < > <= >=
-    AND, OR, XOR, NOT,                          // & | ^ !
+    AND, OR, XOR, NOT, BIT_NOT,                    // & | ^ ! ~
     AND_ASG, OR_ASG, XOR_ASG,                   // &= |= ^=
     INCR, DECR,                                  // ++ --
     SHL, SHR, USHR,                              // << >> >>>
