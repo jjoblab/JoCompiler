@@ -1,0 +1,185 @@
+package io.jocompiler.backend.classfile;
+
+import java.io.ByteArrayOutputStream;
+import java.io.IOException;
+
+import java.nio.file.Files;
+import java.nio.file.Path;
+import java.util.ArrayList;
+import java.util.List;
+
+/**
+ * Writes one complete class file.
+ *
+ * <p>Produces: magic, version, constant pool, access flags, this/super
+ * class, interfaces, fields, methods, SourceFile attribute. Methods carry
+ * a Code attribute with LineNumberTable. Only what the M1 generator needs
+ * is supported; the writer rejects anything else explicitly.</p>
+ */
+public final class ClassFileWriter {
+
+    /** Class-file versions: 8=52, 11=55, 17=61. */
+    private final int majorVersion;
+    private final ConstantPoolBuilder pool;
+
+    private final String thisClassInternal;
+    private final String superClassInternal;
+    private final int accessFlags;
+    private final List<MethodInfo> methods = new ArrayList<>();
+    private final String sourceFileName;
+
+    /** One generated method. */
+    public static final class MethodInfo {
+        final int accessFlags;
+        final String name;
+        final String descriptor;
+        final byte[] code;
+        final int maxStack;
+        final int maxLocals;
+        final int[] lineNumberPairs; // [pc, line, pc, line, ...]
+
+        MethodInfo(int accessFlags, String name, String descriptor,
+                   byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs) {
+            this.accessFlags = accessFlags;
+            this.name = name;
+            this.descriptor = descriptor;
+            this.code = code;
+            this.maxStack = maxStack;
+            this.maxLocals = maxLocals;
+            this.lineNumberPairs = lineNumberPairs;
+        }
+    }
+
+    public ClassFileWriter(int targetVersion, String thisClassInternal,
+                           String superClassInternal, int accessFlags, String sourceFileName) {
+        this(targetVersion, thisClassInternal, superClassInternal, accessFlags,
+                sourceFileName, new ConstantPoolBuilder());
+    }
+
+    /** Variant sharing a constant pool with the emitters. */
+    public ClassFileWriter(int targetVersion, String thisClassInternal,
+                           String superClassInternal, int accessFlags, String sourceFileName,
+                           ConstantPoolBuilder sharedPool) {
+        this.majorVersion = switch (targetVersion) {
+            case 8 -> 52;
+            case 11 -> 55;
+            case 17 -> 61;
+            default -> throw new IllegalArgumentException(
+                    "unsupported target version " + targetVersion + " (accepted: 8, 11, 17)");
+        };
+        this.thisClassInternal = thisClassInternal;
+        this.superClassInternal = superClassInternal;
+        this.accessFlags = accessFlags;
+        this.sourceFileName = sourceFileName;
+        this.pool = sharedPool;
+    }
+
+    /** Adds a method to the class. */
+    public void addMethod(int accessFlags, String name, String descriptor,
+                          byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs) {
+        methods.add(new MethodInfo(accessFlags, name, descriptor, code,
+                maxStack, maxLocals, lineNumberPairs));
+    }
+
+    /** Serialises the class file bytes. */
+    public byte[] toByteArray() {
+        // Build the body first: it interns the remaining constants into the
+        // pool (this/super classes, method names, SourceFile...). Only then
+        // is the pool complete and can be written in front of the body.
+        byte[] bodyBytes = body();
+        ByteArrayOutputStream out = new ByteArrayOutputStream(256);
+        writeU4(out, 0xCAFEBABE);
+        writeU2(out, 0);
+        writeU2(out, majorVersion);
+        pool.writeTo(out);
+        out.write(bodyBytes, 0, bodyBytes.length);
+        return out.toByteArray();
+    }
+
+    /**
+     * Builds the class body following the pool: flags, this/super, zero
+     * interfaces and fields, methods, then SourceFile.
+     */
+    private byte[] body() {
+        int thisClassIndex = pool.classInfo(thisClassInternal);
+        int superClassIndex = superClassInternal == null ? 0 : pool.classInfo(superClassInternal);
+        int sourceFileUtf8 = pool.utf8(sourceFileName);
+        for (MethodInfo m : methods) {
+            pool.utf8(m.name);
+            pool.utf8(m.descriptor);
+        }
+
+        ByteArrayOutputStream body = new ByteArrayOutputStream(256);
+        writeU2(body, accessFlags);
+        writeU2(body, thisClassIndex);
+        writeU2(body, superClassIndex);
+        writeU2(body, 0); // interface count
+        writeU2(body, 0); // field count
+        writeU2(body, methods.size());
+        for (MethodInfo m : methods) {
+            writeMethodFull(body, m);
+        }
+        writeU2(body, 1); // one class attribute
+        writeU2(body, pool.utf8("SourceFile"));
+        writeU4(body, 2);
+        writeU2(body, sourceFileUtf8);
+        return body.toByteArray();
+    }
+
+    private void writeMethodFull(ByteArrayOutputStream out, MethodInfo m) {
+        writeU2(out, m.accessFlags);
+        writeU2(out, pool.utf8(m.name));
+        writeU2(out, pool.utf8(m.descriptor));
+        if (m.code == null) {
+            writeU2(out, 0);
+            return;
+        }
+        writeU2(out, 1); // Code attribute
+        int codeAttrName = pool.utf8("Code");
+        // Build the Code attribute body first to know its length.
+        ByteArrayOutputStream codeAttr = new ByteArrayOutputStream(64);
+        writeU2(codeAttr, m.maxStack);
+        writeU2(codeAttr, m.maxLocals);
+        writeU4(codeAttr, m.code.length);
+        codeAttr.write(m.code, 0, m.code.length);
+        writeU2(codeAttr, 0); // exception table length
+
+        int lineCount = m.lineNumberPairs.length / 2;
+        if (lineCount > 0) {
+            ByteArrayOutputStream lineAttr = new ByteArrayOutputStream(16);
+            writeU2(lineAttr, lineCount);
+            for (int i = 0; i < m.lineNumberPairs.length; i += 2) {
+                writeU2(lineAttr, m.lineNumberPairs[i]);
+                writeU2(lineAttr, m.lineNumberPairs[i + 1]);
+            }
+            writeU2(codeAttr, 1);
+            writeU2(codeAttr, pool.utf8("LineNumberTable"));
+            writeU4(codeAttr, 2 + 4 * lineCount);
+            codeAttr.write(lineAttr.toByteArray(), 0, lineAttr.size());
+        } else {
+            writeU2(codeAttr, 0); // no code attributes
+        }
+
+        writeU2(out, codeAttrName);
+        writeU4(out, codeAttr.size());
+        out.write(codeAttr.toByteArray(), 0, codeAttr.size());
+    }
+
+    /** Writes the class file to disk, creating parent directories. */
+    public void writeTo(Path target) throws IOException {
+        Files.createDirectories(target.getParent());
+        Files.write(target, toByteArray());
+    }
+
+    private static void writeU2(ByteArrayOutputStream out, int v) {
+        out.write((v >> 8) & 0xFF);
+        out.write(v & 0xFF);
+    }
+
+    private static void writeU4(ByteArrayOutputStream out, int v) {
+        out.write((v >> 24) & 0xFF);
+        out.write((v >> 16) & 0xFF);
+        out.write((v >> 8) & 0xFF);
+        out.write(v & 0xFF);
+    }
+}

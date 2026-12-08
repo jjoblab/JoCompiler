@@ -109,8 +109,15 @@ public final class SemanticAnalyzer {
             return true;
         }
         if (expr instanceof IdentifierExpression id) {
-            // M1: bare identifiers are not supported (locals arrive in M2);
-            // this / super / field references arrive in M3.
+            // Qualified-name resolution: a bare identifier that names a class
+            // reachable from the java.lang default import resolves to that
+            // class — exactly what "System" in System.out.println is.
+            String candidate = "java/lang/" + id.name();
+            ClassMetadata cls = lookup(candidate);
+            if (cls != null) {
+                attribution.put(id, TypeDescriptor.ofClass(candidate));
+                return true;
+            }
             error(DiagnosticCode.SEM_UNDEFINED_SYMBOL,
                     "identifier '" + id.name() + "' cannot be resolved in Milestone 1 "
                             + "(locals are planned for M2, fields and this for M3)",
