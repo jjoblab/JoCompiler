@@ -1,6 +1,6 @@
 # JoCompiler — Implementation Status
 
-Version 0.1.0-M1 (Milestone 1 complete). Last updated: 2026-12-08.
+Version 0.4.0-M4 (Milestones 1-4 delivered). Last updated: 2026-12-08.
 
 ## Summary
 
@@ -90,6 +90,26 @@ public static void main(java.lang.String[]);
    5: invokevirtual #20  // PrintStream.println
    8: return
 ```
+
+## Milestones 2-4 (this session)
+
+- **M2 (complete)**: local variables with scoping and definite assignment, numeric typing
+  (unary/binary promotions, widening), arithmetic on int/long/float/double, comparison and
+  short-circuit operators, control flow (if/else, while, do-while, classic for, switch,
+  break/continue), ternary, compound assignment, ++/-- (prefix/postfix semantics validated
+  against javac), string concatenation with locals. StackMapTable frames emitted via a
+  jump-aware stack simulation; frames sorted and deduplicated; dead-goto elimination.
+- **M3 (complete)**: `this`, instance and static fields (with initializers), declared
+  constructors with `super()`/`this()` chaining and implicit super calls, `new T(...)`,
+  inheritance with virtual dispatch, multiple classes per compilation (in-memory classpath
+  registration), subtype assignability through the classpath hierarchy, unqualified calls
+  to instance/static members.
+- **M4 (functional, 1 test remaining)**: arrays (`new T[n]`, primitive and reference
+  arrays, `length`, indexed load/store), exceptions (`throw`, `try/catch/finally` with real
+  exception tables, catch-all handler for finally with rethrow), for-each over arrays,
+  unqualified static self-calls (`invokestatic`), method overloading by descriptor.
+  Remaining failure: `arrayAsFieldAndParameter` — an array-typed field initializer lowers
+  with an operand-stack underflow in the constructor path (under investigation).
 
 ## Development log
 
