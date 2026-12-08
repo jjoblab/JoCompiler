@@ -170,7 +170,10 @@ public final class Lexer {
             pos += 2;
             scanBinaryDigits();
         } else {
-            while (pos < source.length() && isDigit(source.charAt(pos))) {
+            while (pos < source.length() && (isDigit(source.charAt(pos))
+                    || (source.charAt(pos) == '_'
+                        && pos + 1 < source.length()
+                        && isDigit(source.charAt(pos + 1))))) {
                 pos++;
             }
         }

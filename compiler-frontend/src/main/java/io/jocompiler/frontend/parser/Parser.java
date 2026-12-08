@@ -198,10 +198,28 @@ public final class Parser {
             return;
         }
 
-        // field with declarators
-        List<VariableDeclarator> declarators = parseVariableDeclarators();
+        // field: the member name already read is the first declarator
+        List<VariableDeclarator> declarators = new ArrayList<>();
+        VariableDeclarator first = finishDeclarator(memberName, start);
+        declarators.add(first);
+        while (peek() == TokenType.COMMA) {
+            take();
+            SourcePosition declaratorPosition = current().position();
+            String next = expectIdentifier("variable name");
+            declarators.add(finishDeclarator(next, declaratorPosition));
+        }
         expect(TokenType.SEMICOLON);
         fields.add(new FieldDeclaration(start, modifiers, type, declarators));
+    }
+
+    /** Reads the optional initializer of one declarator whose name is consumed. */
+    private VariableDeclarator finishDeclarator(String name, SourcePosition position) {
+        Expression initializer = null;
+        if (peek() == TokenType.ASSIGN) {
+            take();
+            initializer = parseExpression();
+        }
+        return new VariableDeclarator(position, name, initializer);
     }
 
     private Statement parseMethodBody(boolean required) {

@@ -146,7 +146,9 @@ public final class JvmBytecodeGenerator {
         }
         if (expr instanceof BinaryExpression bin
                 && bin.operator() == BinaryExpression.Operator.PLUS) {
-            // string concatenation: StringBuilder.append chain (M1)
+            // string concatenation: StringBuilder.append chain (M1).
+            // On the stack the chain holds: [args...] StringBuilder (value
+            // being appended) — peak of 3 for this subtree.
             emitter.emitNewStringBuilder();
             generateExpression(bin.left(), emitter);
             emitter.emitInvokeVirtual("java/lang/StringBuilder", "append",
@@ -164,7 +166,7 @@ public final class JvmBytecodeGenerator {
             String owner = resolveOwner(fa.receiver());
             TypeDescriptor fieldType = typeDescriptorOf(fa);
             emitter.emitGetStatic(owner, fa.name(), fieldType.descriptor());
-            emitter.raiseStack(1);
+            emitter.raiseStack(stackDepthOf(expr));
             return;
         }
         if (expr instanceof MethodInvocationExpression call) {
@@ -175,6 +177,7 @@ public final class JvmBytecodeGenerator {
                 peak++;
                 emitter.raiseStack(peak);
             }
+            emitter.raiseStack(stackDepthOf(expr));
             String owner = resolveOwner(call.receiver());
             emitter.emitInvokeVirtual(owner, call.name(), callDescriptor(call));
             // result discarded or consumed by the statement
@@ -182,6 +185,43 @@ public final class JvmBytecodeGenerator {
         }
         internalError("expression " + expr.getClass().getSimpleName()
                 + " is not implemented in the M1 generator", expr.position());
+    }
+
+    /**
+     * Operand stack depth an expression needs while being evaluated,
+     * counted above whatever the enclosing context already holds.
+     *
+     * <ul>
+     *   <li>literals and static-field reads: 1</li>
+     *   <li>string concatenation: 3 (value, StringBuilder, copy)</li>
+     *   <li>method calls: receiver + deepest argument + 1</li>
+     * </ul>
+     */
+    private int stackDepthOf(Expression expr) {
+        if (expr instanceof StringLiteral) {
+            return 1;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression) {
+            return 0; // class-name qualifier pushes nothing
+        }
+        if (expr instanceof BinaryExpression bin
+                && bin.operator() == BinaryExpression.Operator.PLUS) {
+            // StringBuilder chain: 1 (builder) + 1 (value) + 1 (dup/new) = 3
+            return 3;
+        }
+        if (expr instanceof FieldAccessExpression fa) {
+            return stackDepthOf(fa.receiver()) + 1;
+        }
+        if (expr instanceof MethodInvocationExpression call) {
+            int depth = stackDepthOf(call.receiver()) + 1; // receiver
+            int argBase = depth; // receiver stays under the args
+            int argPeak = 0;
+            for (Expression arg : call.arguments()) {
+                argPeak = Math.max(argPeak, stackDepthOf(arg));
+            }
+            return Math.max(depth + argPeak, argBase + call.arguments().size());
+        }
+        return 1;
     }
 
     // ------------------------------------------------------------------
