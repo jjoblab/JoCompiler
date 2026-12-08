@@ -6,6 +6,7 @@ import io.jocompiler.api.diagnostics.DiagnosticCode;
 import io.jocompiler.api.diagnostics.DiagnosticReporter;
 import io.jocompiler.api.diagnostics.DiagnosticSeverity;
 import io.jocompiler.backend.classfile.BytecodeEmitter;
+import io.jocompiler.backend.classfile.BytecodeEmitter.Frame;
 import io.jocompiler.backend.classfile.ClassFileWriter;
 import io.jocompiler.backend.classfile.ConstantPoolBuilder;
 import io.jocompiler.frontend.ast.CompilationUnit;
@@ -109,7 +110,7 @@ public final class JvmBytecodeGenerator {
                         unit.type().fields());
                 writer.addMethod(constructorAccessFlags(ctor), "<init>", descriptor,
                         result.code, result.maxStack, result.maxLocals, result.lineNumbers,
-                        result.stackMapTable);
+                        result.stackMapTable, result.exceptionTableOrNull());
             }
         }
 
@@ -121,7 +122,7 @@ public final class JvmBytecodeGenerator {
             MethodResult result = generateMethodBody(method, descriptor);
             writer.addMethod(methodAccessFlags(method), method.name(), descriptor,
                     result.code, result.maxStack, result.maxLocals, result.lineNumbers,
-                    result.stackMapTable);
+                    result.stackMapTable, result.exceptionTableOrNull());
         }
 
         return writer.toByteArray();
@@ -275,8 +276,10 @@ public final class JvmBytecodeGenerator {
         }
         emitter.emitReturn("V");
 
-        return new MethodResult(emitter.assemble(), emitter.maxStack(), emitter.maxLocals(),
-                emitter.lineNumberPairs(), emitter.stackMapTable());
+        byte[] code = emitter.assemble();
+        resolveExceptionEntries();
+        return new MethodResult(code, emitter.maxStack(), emitter.maxLocals(),
+                emitter.lineNumberPairs(), emitter.stackMapTable(), emitter);
     }
 
     private String ctorCallDescriptor(io.jocompiler.frontend.ast.expr.MethodInvocationExpression call) {
@@ -302,7 +305,11 @@ public final class JvmBytecodeGenerator {
     // Method bodies
 
     private record MethodResult(byte[] code, int maxStack, int maxLocals, int[] lineNumbers,
-                                byte[] stackMapTable) {
+                                byte[] stackMapTable, BytecodeEmitter emitter) {
+
+        byte[] exceptionTableOrNull() {
+            return emitter.exceptionTable();
+        }
     }
 
     private MethodResult generateMethodBody(io.jocompiler.frontend.ast.MethodDeclaration method,
@@ -331,8 +338,10 @@ public final class JvmBytecodeGenerator {
             emitter.emitReturn(returnType);
         }
 
-        return new MethodResult(emitter.assemble(), emitter.maxStack(), emitter.maxLocals(),
-                emitter.lineNumberPairs(), emitter.stackMapTable());
+        byte[] code = emitter.assemble();
+        resolveExceptionEntries();
+        return new MethodResult(code, emitter.maxStack(), emitter.maxLocals(),
+                emitter.lineNumberPairs(), emitter.stackMapTable(), emitter);
     }
 
     private List<String> parameterDescriptors(io.jocompiler.frontend.ast.MethodDeclaration method) {
@@ -496,6 +505,20 @@ public final class JvmBytecodeGenerator {
             generateSwitch(sw, emitter, localSlots);
             return;
         }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.ThrowStatement ts) {
+            emitter.markLine(stmt.position().line());
+            generateExpression(ts.expression(), emitter, localSlots);
+            emitter.emitAthrow();
+            return;
+        }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.TryStatement ts) {
+            generateTry(ts, emitter, localSlots);
+            return;
+        }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.ForEachStatement fs) {
+            generateForEach(fs, emitter, localSlots);
+            return;
+        }
         internalError("statement " + stmt.getClass().getSimpleName()
                 + " is not implemented in the M2 generator", stmt.position());
     }
@@ -507,10 +530,18 @@ public final class JvmBytecodeGenerator {
         return slot;
     }
 
-    /** Smallest free slot index not used by the live locals. */
+    /** First slot index unused by the live locals (fills holes). */
     private int nextFreeSlot(Map<String, Integer> localSlots) {
-        return localSlots.size() == 0 ? 0
-                : localSlots.values().stream().mapToInt(Integer::intValue).max().getAsInt() + 1;
+        java.util.Set<Integer> used = new java.util.HashSet<>();
+        for (int s : localSlots.values()) {
+            used.add(s);
+            // long/double neighbours are tracked through separate entries
+        }
+        int slot = 0;
+        while (used.contains(slot)) {
+            slot++;
+        }
+        return slot;
     }
 
     // ------------------------------------------------------------------
@@ -710,8 +741,35 @@ public final class JvmBytecodeGenerator {
             emitter.emitInvokeSpecial(className, "<init>", ctorDescriptor);
             return;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.NewArrayExpression na) {
+            // new T[size]
+            generateExpression(na.dimensions().get(0), emitter, localSlots);
+            String arrayDescriptor = typeOf(na).descriptor(); // [element
+            String element = arrayDescriptor.substring(1);
+            if (element.startsWith("L") || element.startsWith("[")) {
+                String internal = element.startsWith("L")
+                        ? element.substring(1, element.length() - 1) : element;
+                emitter.emitANewArray(internal);
+            } else {
+                emitter.emitNewArray(element);
+            }
+            return;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.ArrayAccessExpression aa) {
+            generateExpression(aa.array(), emitter, localSlots);
+            generateExpression(aa.index(), emitter, localSlots);
+            String element = typeOf(aa).descriptor();
+            emitter.emitArrayLoad(element);
+            return;
+        }
         if (expr instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa) {
             generateExpression(fa.receiver(), emitter, localSlots);
+            // array .length
+            TypeDescriptor receiverType = typeOf(fa.receiver());
+            if (receiverType.descriptor().startsWith("[")) {
+                emitter.emitArrayLength();
+                return;
+            }
             String owner = resolveOwner(fa.receiver());
             TypeDescriptor fieldType = typeOf(fa);
             boolean receiverIsClassQualifier = fa.receiver() instanceof IdentifierExpression id
@@ -724,6 +782,17 @@ public final class JvmBytecodeGenerator {
             return;
         }
         if (expr instanceof MethodInvocationExpression call) {
+            boolean staticSelfCall = attribution.get(
+                    "staticSelfCall:" + System.identityHashCode(call)) != null;
+            if (staticSelfCall) {
+                for (Expression arg : call.arguments()) {
+                    generateExpression(arg, emitter, localSlots);
+                }
+                String callDescriptor = attribution.get(
+                        "callDescriptor:" + System.identityHashCode(call)).descriptor();
+                emitter.emitInvokeStatic(internalClassName, call.name(), callDescriptor);
+                return;
+            }
             boolean implicitThis = attribution.get(
                     "implicitThis:" + System.identityHashCode(call)) != null;
             if (implicitThis) {
@@ -757,6 +826,167 @@ public final class JvmBytecodeGenerator {
                 + " is not implemented in the M2 generator", expr.position());
     }
 
+    // ------------------------------------------------------------------
+    // M4: try/catch and foreach lowering
+
+    /** A lowered try: pcs and catch types resolved after assembly. */
+    private static final class PendingTry {
+        BytecodeEmitter emitter;
+        BytecodeEmitter.Label start;
+        BytecodeEmitter.Label end;
+        java.util.List<BytecodeEmitter.Label> handlers = new java.util.ArrayList<>();
+        java.util.List<String> catchTypes = new java.util.ArrayList<>();
+    }
+
+    private final java.util.List<PendingTry> pendingTries = new java.util.ArrayList<>();
+
+    /**
+     * try/catch/finally: the try range is registered in the exception
+     * table; each catch is a handler that receives the exception on the
+     * stack. Finally runs on the normal exit (the exceptional path is
+     * covered by a catch-all that runs finally and rethrows).
+     */
+    private void generateTry(io.jocompiler.frontend.ast.stmt.TryStatement ts,
+                             BytecodeEmitter emitter, Map<String, Integer> localSlots) {
+        emitter.markLine(ts.position().line());
+        BytecodeEmitter.Label start = emitter.newLabel();
+        BytecodeEmitter.Label end = emitter.newLabel();
+        BytecodeEmitter.Label afterCatch = emitter.newLabel();
+
+        PendingTry pending = new PendingTry();
+        pending.emitter = emitter;
+        pending.start = start;
+        pending.end = end;
+
+        emitter.bind(start);
+        Frame tryEntry = emitter.currentFrame();
+        generateStatement(ts.tryBody(), emitter, localSlots);
+        emitter.bind(end);
+        emitter.emitGoto(afterCatch, "try done");
+
+        // handlers: one per catch clause. Handlers enter with the locals of
+        // the try body start (any point of the range must be compatible).
+        Map<String, Integer> catchSlots = new HashMap<>(localSlots);
+        for (var c : ts.catches()) {
+            BytecodeEmitter.Label handler = emitter.newLabel();
+            emitter.bindExceptionHandler(handler, caughtTypeOf(c), tryEntry);
+            // the exception reference arrives on the operand stack: store it
+            String caught = caughtTypeOf(c);
+            int slot = allocateSlot(catchSlots, c.variableName(), caught, emitter);
+            emitter.emitStoreLocal(slot, caught);
+            generateStatement(c.body(), emitter, catchSlots);
+            emitter.emitGoto(afterCatch, "catch done");
+            pending.handlers.add(handler);
+            pending.catchTypes.add(caught);
+        }
+
+        // finally: catch-all over the whole try (and handlers) that runs the
+        // finally block and rethrows
+        if (ts.finallyBody() != null) {
+            BytecodeEmitter.Label anyHandler = emitter.newLabel();
+            // the any-handler covers the try range and the catch handlers
+            emitter.bindExceptionHandler(anyHandler, "Ljava/lang/Throwable;", tryEntry);
+            // exception on stack: run finally, then rethrow
+            String caught = "Ljava/lang/Throwable;";
+            int tmpSlot = allocateSlot(catchSlots, "$ex" + System.identityHashCode(ts), caught,
+                    emitter);
+            emitter.emitStoreLocal(tmpSlot, caught);
+            generateStatement(ts.finallyBody(), emitter, catchSlots);
+            emitter.emitLoadLocal(tmpSlot, caught);
+            emitter.emitAthrow();
+            // register after pcs are final: handled in resolveExceptionEntries
+            pendingTries.add(pending);
+            // we need the anyHandler in the pending structure too
+            pending.handlers.add(anyHandler);
+            pending.catchTypes.add(null); // catch-all
+            // the finally on the normal exit; the linear state resumes from
+            // the try-entry locals (handler locals must not leak forward)
+            emitter.adoptLocals(tryEntry);
+            emitter.bind(afterCatch);
+            generateStatement(ts.finallyBody(), emitter, localSlots);
+        } else {
+            emitter.adoptLocals(tryEntry);
+            emitter.bind(afterCatch);
+            pendingTries.add(pending);
+        }
+    }
+
+    /** Internal name of the caught exception type. */
+    private String caughtTypeOf(io.jocompiler.frontend.ast.stmt.TryStatement.CatchClause c) {
+        String name = c.exceptionType().name();
+        if (name == null) {
+            return "java/lang/Throwable";
+        }
+        if (name.contains(".")) {
+            return name.replace('.', '/');
+        }
+        return "java/lang/" + name;
+    }
+
+    /** Resolves pending exception entries after assembly (pcs are final). */
+    private void resolveExceptionEntries() {
+        for (PendingTry pending : pendingTries) {
+            BytecodeEmitter emitter = pending.emitter;
+            int startPc = emitter.pcOf(pending.start);
+            int endPc = emitter.pcOf(pending.end);
+            for (int i = 0; i < pending.handlers.size(); i++) {
+                int handlerPc = emitter.pcOf(pending.handlers.get(i));
+                emitter.addExceptionEntry(startPc, endPc, handlerPc, pending.catchTypes.get(i));
+            }
+        }
+        pendingTries.clear();
+    }
+
+    /** foreach over arrays: index local, length bound, element store, body. */
+    private void generateForEach(io.jocompiler.frontend.ast.stmt.ForEachStatement fs,
+                                  BytecodeEmitter emitter, Map<String, Integer> localSlots) {
+        emitter.markLine(fs.position().line());
+        String arrayDescriptor = typeOf(fs.iterable()).descriptor();
+        String elementDescriptor = arrayDescriptor.substring(1);
+        String idxKey = "$idx" + System.identityHashCode(fs);
+        String arrKey = "$arr" + System.identityHashCode(fs);
+        int indexSlot = allocateSlot(localSlots, idxKey, "I", emitter);
+        int arraySlot = allocateSlot(localSlots, arrKey, arrayDescriptor, emitter);
+
+        generateExpression(fs.iterable(), emitter, localSlots);
+        emitter.emitStoreLocal(arraySlot, arrayDescriptor);
+        emitter.emitIntConstant(0);
+        emitter.emitStoreLocal(indexSlot, "I");
+        // initialise the element variable so every frame at the loop end
+        // sees a defined integer (branch and goto paths must agree)
+        int varSlotPre = allocateSlot(localSlots, fs.variableName(), elementDescriptor, emitter);
+        emitter.emitIntConstant(0);
+        emitter.emitStoreLocal(varSlotPre, elementDescriptor);
+
+        BytecodeEmitter.Label start = emitter.newLabel();
+        BytecodeEmitter.Label update = emitter.newLabel();
+        BytecodeEmitter.Label end = emitter.newLabel();
+        emitter.bind(start);
+        emitter.emitLoadLocal(indexSlot, "I");
+        emitter.emitLoadLocal(arraySlot, arrayDescriptor);
+        emitter.emitArrayLength();
+        emitter.emitBranch(0xa2 /* if_icmpge: idx >= len -> end */, end, 2, "if idx >= len");
+        emitter.emitLoadLocal(arraySlot, arrayDescriptor);
+        emitter.emitLoadLocal(indexSlot, "I");
+        emitter.emitArrayLoad(elementDescriptor);
+        // varSlotPre already reserved this name in localSlots: reuse it
+        int varSlot = localSlots.get(fs.variableName());
+        emitter.emitStoreLocal(varSlot, elementDescriptor);
+
+        loops.push(new LoopContext(end, update));
+        generateStatement(fs.body(), emitter, localSlots);
+        loops.pop();
+
+        emitter.bind(update);
+        emitter.emitIinc(indexSlot, 1);
+        emitter.emitGoto(start, "loop");
+        emitter.bind(end);
+        // recycle the temporaries so later statements reuse these slots
+        localSlots.remove(idxKey);
+        localSlots.remove(arrKey);
+        localSlots.remove(fs.variableName());
+    }
+
     /** Internal name of the class being instantiated. */
     private String newObjectInternalName(io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
         TypeDescriptor t = typeOf(news);
@@ -783,6 +1013,18 @@ public final class JvmBytecodeGenerator {
             String owner = resolveOwner(fa.receiver());
             emitter.emitPutField(owner, fa.name(), typeOf(target).descriptor());
             // as an expression, an assignment has the assigned value
+            generateExpression(target, emitter, localSlots);
+            return;
+        }
+        // array[index] = value: array, index, value, store
+        if (target instanceof io.jocompiler.frontend.ast.expr.ArrayAccessExpression aa) {
+            String element = typeOf(target).descriptor();
+            generateExpression(aa.array(), emitter, localSlots);
+            generateExpression(aa.index(), emitter, localSlots);
+            generateExpression(value, emitter, localSlots);
+            emitConversionTo(emitter, typeOf(value), element);
+            emitter.emitArrayStore(element);
+            // assignment value for expression contexts
             generateExpression(target, emitter, localSlots);
             return;
         }

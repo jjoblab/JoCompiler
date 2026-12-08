@@ -38,10 +38,18 @@ public final class ClassFileWriter {
         final int maxLocals;
         final int[] lineNumberPairs; // [pc, line, pc, line, ...]
         final byte[] stackMapTable; // attribute body (without name+length) or null
+        final byte[] exceptionTable; // attribute body or null
 
         MethodInfo(int accessFlags, String name, String descriptor,
                    byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs,
                    byte[] stackMapTable) {
+            this(accessFlags, name, descriptor, code, maxStack, maxLocals, lineNumberPairs,
+                    stackMapTable, null);
+        }
+
+        MethodInfo(int accessFlags, String name, String descriptor,
+                   byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs,
+                   byte[] stackMapTable, byte[] exceptionTable) {
             this.accessFlags = accessFlags;
             this.name = name;
             this.descriptor = descriptor;
@@ -50,6 +58,7 @@ public final class ClassFileWriter {
             this.maxLocals = maxLocals;
             this.lineNumberPairs = lineNumberPairs;
             this.stackMapTable = stackMapTable;
+            this.exceptionTable = exceptionTable;
         }
     }
 
@@ -101,6 +110,14 @@ public final class ClassFileWriter {
                           byte[] stackMapTable) {
         methods.add(new MethodInfo(accessFlags, name, descriptor, code,
                 maxStack, maxLocals, lineNumberPairs, stackMapTable));
+    }
+
+    /** Adds a method with StackMapTable and exception table bodies. */
+    public void addMethod(int accessFlags, String name, String descriptor,
+                          byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs,
+                          byte[] stackMapTable, byte[] exceptionTable) {
+        methods.add(new MethodInfo(accessFlags, name, descriptor, code,
+                maxStack, maxLocals, lineNumberPairs, stackMapTable, exceptionTable));
     }
 
     /** Serialises the class file bytes. */
@@ -170,7 +187,11 @@ public final class ClassFileWriter {
         writeU2(codeAttr, m.maxLocals);
         writeU4(codeAttr, m.code.length);
         codeAttr.write(m.code, 0, m.code.length);
-        writeU2(codeAttr, 0); // exception table length
+        if (m.exceptionTable != null) {
+            codeAttr.write(m.exceptionTable, 0, m.exceptionTable.length);
+        } else {
+            writeU2(codeAttr, 0); // exception table length
+        }
 
         int lineCount = m.lineNumberPairs.length / 2;
         boolean hasStackMap = m.stackMapTable != null;

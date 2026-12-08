@@ -73,6 +73,26 @@ public final class BytecodeEmitter {
     public static final int FRETURN = 0xae;
     public static final int DRETURN = 0xaf;
     public static final int ARETURN = 0xb0;
+    // arrays and exceptions
+    public static final int ARRAYLENGTH = 0xbe;
+    public static final int NEWARRAY = 0xbc;
+    public static final int IALOAD = 0x2e;
+    public static final int LALOAD = 0x2f;
+    public static final int FALOAD = 0x30;
+    public static final int DALOAD = 0x31;
+    public static final int AALOAD = 0x32;
+    public static final int BALOAD = 0x33;
+    public static final int CALOAD = 0x34;
+    public static final int SALOAD = 0x35;
+    public static final int IASTORE = 0x4f;
+    public static final int LASTORE = 0x50;
+    public static final int FASTORE = 0x51;
+    public static final int DASTORE = 0x52;
+    public static final int AASTORE = 0x53;
+    public static final int BASTORE = 0x54;
+    public static final int CASTORE = 0x55;
+    public static final int SASTORE = 0x56;
+    public static final int ATHROW = 0xbf;
 
     private final ConstantPoolBuilder pool;
     private final List<Instruction> instructions = new ArrayList<>();
@@ -157,7 +177,7 @@ public final class BytecodeEmitter {
             case "J" -> VerificationType.LONG;
             case "F" -> VerificationType.FLOAT;
             case "D" -> VerificationType.DOUBLE;
-            default -> VerificationType.OBJECT;
+            default -> VerificationType.OBJECT; // classes and arrays
         };
     }
 
@@ -191,6 +211,46 @@ public final class BytecodeEmitter {
 
     public Label newLabel() {
         return new Label();
+    }
+
+    /**
+     * Binds an exception handler: the JVM enters with the exception on the
+     * stack and the locals of the try-range entry point, so the handler
+     * frame adopts those locals (plus the exception on the stack).
+     *
+     * @param tryLocals local state at the try body start (frame reference)
+     */
+    public void bindExceptionHandler(Label label, String exceptionDescriptor,
+                                      Frame tryLocals) {
+        stackTypes.clear();
+        stackTypeNames.clear();
+        push(verificationTypeOf(exceptionDescriptor), exceptionDescriptor);
+        // adopt the try-range locals: any point in the range must merge into
+        // the handler frame cleanly
+        localTypes.clear();
+        localTypeNames.clear();
+        if (tryLocals != null) {
+            localTypes.addAll(tryLocals.locals());
+            localTypeNames.addAll(tryLocals.localNames());
+        }
+        bind(label);
+    }
+
+    /** Current frame snapshot (locals + stack), for try-entry capture. */
+    public Frame currentFrame() {
+        return new Frame(List.copyOf(localTypes), List.copyOf(localTypeNames),
+                List.copyOf(stackTypes), List.copyOf(stackTypeNames));
+    }
+
+    /** Adopts the locals of a snapshot (used to resume the normal path). */
+    public void adoptLocals(Frame frame) {
+        if (frame == null) {
+            return;
+        }
+        localTypes.clear();
+        localTypeNames.clear();
+        localTypes.addAll(frame.locals());
+        localTypeNames.addAll(frame.localNames());
     }
 
     public void bind(Label label) {
@@ -385,6 +445,14 @@ public final class BytecodeEmitter {
         simulateInvoke(descriptor);
     }
 
+    /** Emits {@code invokestatic} and simulates its stack effect. */
+    public void emitInvokeStatic(String owner, String name, String descriptor) {
+        int poolIndex = pool.methodRef(owner, name, descriptor);
+        instructions.add(new Instruction(0xb8, new int[]{poolIndex}, null,
+                "invokestatic " + owner + "." + name));
+        simulateInvokeNoReceiver(descriptor);
+    }
+
     /** Emits {@code invokespecial} and simulates its stack effect. */
     public void emitInvokeSpecial(String owner, String name, String descriptor) {
         int poolIndex = pool.methodRef(owner, name, descriptor);
@@ -504,6 +572,115 @@ public final class BytecodeEmitter {
         push(verificationTypeOf(resultDescriptor), resultDescriptor);
     }
 
+    /** Emits {@code newarray <atype>} for a primitive element type. */
+    public void emitNewArray(String elementDescriptor) {
+        pop(); // count
+        int atype = switch (elementDescriptor) {
+            case "Z" -> 4;
+            case "C" -> 5;
+            case "F" -> 6;
+            case "D" -> 7;
+            case "B" -> 8;
+            case "S" -> 9;
+            case "I" -> 10;
+            default -> -1;
+        };
+        if (atype == -1) {
+            throw new IllegalStateException("newarray of " + elementDescriptor);
+        }
+        instructions.add(new Instruction(NEWARRAY, new int[]{atype}, null, "newarray"));
+        push(VerificationType.OBJECT, "[" + elementDescriptor);
+    }
+
+    /** Emits {@code anewarray <class>}. */
+    public void emitANewArray(String elementInternalName) {
+        pop(); // count
+        int poolIndex = pool.classInfo(elementInternalName);
+        instructions.add(new Instruction(0xbd, new int[]{poolIndex}, null,
+                "anewarray " + elementInternalName));
+        push(VerificationType.OBJECT, "[L" + elementInternalName + ";");
+    }
+
+    /** Emits {@code arraylength}: pops the array, pushes the int. */
+    public void emitArrayLength() {
+        pop();
+        instructions.add(new Instruction(ARRAYLENGTH, new int[0], null, "arraylength"));
+        push(VerificationType.INTEGER, "I");
+    }
+
+    /** Emits the load opcode for the element descriptor. */
+    public void emitArrayLoad(String elementDescriptor) {
+        pop(); // index
+        pop(); // array
+        int opcode = switch (elementDescriptor.charAt(0)) {
+            case 'I' -> IALOAD;
+            case 'J' -> LALOAD;
+            case 'F' -> FALOAD;
+            case 'D' -> DALOAD;
+            case 'B' -> BALOAD;
+            case 'C' -> CALOAD;
+            case 'S' -> SALOAD;
+            default -> AALOAD;
+        };
+        instructions.add(new Instruction(opcode, new int[0], null, "arrayload"));
+        push(verificationTypeOf(elementDescriptor), elementDescriptor);
+    }
+
+    /** Emits the store opcode for the element descriptor. */
+    public void emitArrayStore(String elementDescriptor) {
+        pop(); // value
+        pop(); // index
+        pop(); // array
+        int opcode = switch (elementDescriptor.charAt(0)) {
+            case 'I' -> IASTORE;
+            case 'J' -> LASTORE;
+            case 'F' -> FASTORE;
+            case 'D' -> DASTORE;
+            case 'B' -> BASTORE;
+            case 'C' -> CASTORE;
+            case 'S' -> SASTORE;
+            default -> AASTORE;
+        };
+        instructions.add(new Instruction(opcode, new int[0], null, "arraystore"));
+    }
+
+    /** Emits {@code athrow}: pops the exception reference and throws. */
+    public void emitAthrow() {
+        pop();
+        instructions.add(new Instruction(ATHROW, new int[0], null, "athrow"));
+    }
+
+    /** Exception table entry. */
+    public record ExceptionEntry(int startPc, int endPc, int handlerPc, String catchType) {
+    }
+
+    private final List<ExceptionEntry> exceptionEntries = new ArrayList<>();
+
+    /** Records an exception entry with final pcs (call after assembly). */
+    public void addExceptionEntry(int startPc, int endPc, int handlerPc, String catchType) {
+        exceptionEntries.add(new ExceptionEntry(startPc, endPc, handlerPc, catchType));
+    }
+
+    /** Exception table as attribute body, or null when empty. */
+    public byte[] exceptionTable() {
+        if (exceptionEntries.isEmpty()) {
+            return null;
+        }
+        java.io.ByteArrayOutputStream out = new java.io.ByteArrayOutputStream();
+        writeU2(out, exceptionEntries.size());
+        for (ExceptionEntry e : exceptionEntries) {
+            writeU2(out, e.startPc());
+            writeU2(out, e.endPc());
+            writeU2(out, e.handlerPc());
+            if (e.catchType() == null) {
+                writeU2(out, 0);
+            } else {
+                writeU2(out, pool.classInfo(e.catchType()));
+            }
+        }
+        return out.toByteArray();
+    }
+
     /** Emits the right return opcode for the descriptor. */
     public void emitReturn(String descriptor) {
         if (descriptor.equals("V")) {
@@ -591,6 +768,40 @@ public final class BytecodeEmitter {
 
     // ------------------------------------------------------------------
     // Invoke simulation
+
+    /** Like {@link #simulateInvoke} without popping a receiver. */
+    private void simulateInvokeNoReceiver(String descriptor) {
+        String params = descriptor.substring(1, descriptor.indexOf(')'));
+        int i = params.length();
+        while (i > 0) {
+            char c = params.charAt(i - 1);
+            if (c == ';') {
+                int open = params.lastIndexOf('L', i - 1);
+                pop();
+                i = open;
+            } else if (c == '[') {
+                int start = i - 1;
+                while (start > 0 && params.charAt(start - 1) == '[') {
+                    start--;
+                }
+                if (start > 0 && params.charAt(start - 1) == 'L') {
+                    int open = params.lastIndexOf('L', start - 1);
+                    pop();
+                    i = open;
+                } else {
+                    pop();
+                    i = start;
+                }
+            } else {
+                pop();
+                i--;
+            }
+        }
+        String ret = descriptor.substring(descriptor.indexOf(')') + 1);
+        if (!ret.equals("V")) {
+            push(verificationTypeOf(ret), ret);
+        }
+    }
 
     private void simulateInvoke(String descriptor) {
         String params = descriptor.substring(1, descriptor.indexOf(')'));
@@ -703,8 +914,8 @@ public final class BytecodeEmitter {
         int[] operands = instruction.operands();
         Label label = instruction.label();
         switch (instruction.opcode()) {
-            case LDC -> writeU1(out, operands[0]);
-            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW -> writeU2(out, operands[0]);
+            case LDC, NEWARRAY -> writeU1(out, operands[0]);
+            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8 -> writeU2(out, operands[0]);
             case ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE, ASTORE ->
                 writeU1(out, operands[0]);
             case BIPUSH -> writeU1(out, operands[0]);
@@ -757,8 +968,9 @@ public final class BytecodeEmitter {
         }
         return switch (opcode) {
             case LDC, ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE,
-                    ASTORE, BIPUSH -> 2;
-            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, SIPUSH -> 3;
+                    ASTORE, BIPUSH, NEWARRAY -> 2;
+            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW,
+                    SIPUSH, 0xbd, 0xb8 -> 3;
             case IINC -> 3;
             default -> instruction.label() != null || instruction.operands().length == 1 ? 3 : 1;
         };
@@ -864,6 +1076,14 @@ public final class BytecodeEmitter {
         return offsets[label.position];
     }
 
+    /** Byte offset of a bound label (public for exception-table wiring). */
+    public int pcOf(Label label) {
+        if (!label.resolved) {
+            throw new IllegalStateException("label not bound");
+        }
+        return labelOffset(label);
+    }
+
     private void writeFrame(ByteArrayOutputStream out, int delta, Frame frame) {
         // full_frame (255): always verifier-valid
         writeU1(out, 255);
@@ -888,8 +1108,20 @@ public final class BytecodeEmitter {
                 case OBJECT -> {
                     writeU1(out, 7);
                     String name = names.get(i);
-                    String internal = name != null && name.startsWith("L") && name.endsWith(";")
-                            ? name.substring(1, name.length() - 1) : "java/lang/Object";
+                    String internal;
+                    if (name == null) {
+                        internal = "java/lang/Object";
+                    } else if (name.startsWith("L") && name.endsWith(";") && name.length() > 2) {
+                        internal = name.substring(1, name.length() - 1);
+                    } else if (name.startsWith("[")) {
+                        // array types are classes whose internal name is the descriptor
+                        internal = name;
+                    } else if (name.length() == 1) {
+                        // primitive fallback (should not happen for OBJECT)
+                        internal = "java/lang/Object";
+                    } else {
+                        internal = name;
+                    }
                     writeU2(out, pool.classInfo(internal));
                 }
             }

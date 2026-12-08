@@ -440,9 +440,20 @@ public final class Parser {
                 out.add(new ReturnStatement(start, value));
                 return;
             }
-            case ASSERT, SYNCHRONIZED, TRY, THROW: {
+            case THROW: {
+                take();
+                Expression exception = parseExpression();
+                expect(TokenType.SEMICOLON);
+                out.add(new io.jocompiler.frontend.ast.stmt.ThrowStatement(start, exception));
+                return;
+            }
+            case TRY: {
+                out.add(parseTryStatement());
+                return;
+            }
+            case ASSERT, SYNCHRONIZED: {
                 error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                        "assert/try/throw/synchronized are not supported in Milestone 2 (planned: M4)",
+                        "assert/synchronized are not supported in v1 (design reference only)",
                         current());
                 synchronizeToStatement();
                 return;
@@ -499,6 +510,34 @@ public final class Parser {
      * Classic switch: {@code switch (sel) { case C1: ... break; default: ... }}.
      * Case labels are constant expressions; fall-through preserved.
      */
+    /** try / catch (...) / finally */
+    private Statement parseTryStatement() {
+        SourcePosition start = current().position();
+        expect(TokenType.TRY);
+        BlockStatement tryBody = parseBlock();
+        List<io.jocompiler.frontend.ast.stmt.TryStatement.CatchClause> catches = new ArrayList<>();
+        Statement finallyBody = null;
+        while (peek() == TokenType.CATCH) {
+            take();
+            expect(TokenType.LPAREN);
+            TypeReference exceptionType = parseTypeReference();
+            String variableName = expectIdentifier("catch variable");
+            expect(TokenType.RPAREN);
+            BlockStatement catchBody = parseBlock();
+            catches.add(new io.jocompiler.frontend.ast.stmt.TryStatement.CatchClause(
+                    exceptionType, variableName, catchBody));
+        }
+        if (peek() == TokenType.FINALLY) {
+            take();
+            finallyBody = parseBlock();
+        }
+        if (catches.isEmpty() && finallyBody == null) {
+            error(DiagnosticCode.PARSE_EXPECTED,
+                    "try requires at least one catch clause or a finally block", current());
+        }
+        return new io.jocompiler.frontend.ast.stmt.TryStatement(start, tryBody, catches, finallyBody);
+    }
+
     private Statement parseSwitchStatement() {
         SourcePosition start = current().position();
         expect(TokenType.SWITCH);
@@ -550,6 +589,21 @@ public final class Parser {
         SourcePosition start = current().position();
         expect(TokenType.FOR);
         expect(TokenType.LPAREN);
+        // enhanced for: for (Type name : expr)
+        if (isTypeStart(peek())) {
+            int save = pos;
+            TypeReference elementType = parseTypeReference();
+            if (peek() == TokenType.IDENTIFIER && peek(1) == TokenType.COLON) {
+                String variableName = take().text();
+                take(); // ':'
+                Expression iterable = parseExpression();
+                expect(TokenType.RPAREN);
+                Statement body = parseSingleStatement();
+                return new io.jocompiler.frontend.ast.stmt.ForEachStatement(
+                        start, elementType, variableName, iterable, body);
+            }
+            pos = save; // plain for: rewind
+        }
         Statement initializer = null;
         if (peek() == TokenType.SEMICOLON) {
             take();
@@ -831,6 +885,14 @@ public final class Parser {
                             UnaryExpression.Operator.POSTFIX_DECREMENT, primary, true);
                     continue;
                 }
+                case LBRACKET: {
+                    take();
+                    Expression index = parseExpression();
+                    expect(TokenType.RBRACKET);
+                    primary = new io.jocompiler.frontend.ast.expr.ArrayAccessExpression(
+                            primary.position(), primary, index);
+                    continue;
+                }
                 case INSTANCEOF: {
                     take();
                     TypeReference type = parseTypeReference();
@@ -926,18 +988,20 @@ public final class Parser {
             }
             case NEW: {
                 take();
+                // primitive or named element type
                 String typeName = IdentifierOrKeywordAsName();
                 while (peek() == TokenType.DOT) {
                     take();
                     typeName += "." + IdentifierOrKeywordAsName();
                 }
                 if (peek() == TokenType.LBRACKET) {
-                    error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                            "array creation is not supported in Milestone 1 (planned: M4)", current());
-                    while (peek() != TokenType.EOF) {
-                        take();
-                    }
-                    return new IdentifierExpression(token.position(), "<error>");
+                    // new T[expr] (single-dimension arrays in M4)
+                    take();
+                    Expression size = parseExpression();
+                    expect(TokenType.RBRACKET);
+                    TypeReference elementType = new TypeReference(token.position(), typeName, 0);
+                    return new io.jocompiler.frontend.ast.expr.NewArrayExpression(
+                            token.position(), elementType, List.of(size));
                 }
                 List<Expression> arguments = parseArguments();
                 return new io.jocompiler.frontend.ast.expr.NewObjectExpression(

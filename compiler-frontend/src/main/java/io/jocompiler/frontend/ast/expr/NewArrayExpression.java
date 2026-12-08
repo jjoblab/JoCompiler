@@ -1,0 +1,33 @@
+package io.jocompiler.frontend.ast.expr;
+
+import io.jocompiler.frontend.ast.AstVisitor;
+import io.jocompiler.frontend.ast.Expression;
+import io.jocompiler.frontend.ast.TypeReference;
+
+import java.util.List;
+
+/** Array creation: {@code new T[size]}. */
+public final class NewArrayExpression extends Expression {
+    private final TypeReference elementType;
+    private final List<Expression> dimensions;
+
+    public NewArrayExpression(io.jocompiler.api.source.SourcePosition position,
+                              TypeReference elementType, List<Expression> dimensions) {
+        super(position);
+        this.elementType = elementType;
+        this.dimensions = List.copyOf(dimensions);
+    }
+
+    /** Element type as written (primitives or class names). */
+    public TypeReference elementType() {
+        return elementType;
+    }
+
+    public List<Expression> dimensions() {
+        return dimensions;
+    }
+
+    public <R, P> R accept(AstVisitor<R, P> visitor, P param) {
+        return visitor.visitNewArrayExpression(this, param);
+    }
+}

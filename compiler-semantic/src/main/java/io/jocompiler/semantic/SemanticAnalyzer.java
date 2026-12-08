@@ -269,9 +269,26 @@ public final class SemanticAnalyzer {
         if (stmt instanceof SwitchStatement sw) {
             return analyzeSwitch(sw, scope, attribution);
         }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.ThrowStatement ts) {
+            boolean ok = analyzeExpression(ts.expression(), scope, attribution);
+            TypeDescriptor type = attribution.get(ts.expression());
+            if (ok && (type == null || !type.isReference()
+                    || !isThrowable(type))) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "can only throw Throwable types, found " + type, ts.expression().position());
+                return false;
+            }
+            return ok;
+        }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.TryStatement ts) {
+            return analyzeTry(ts, scope, attribution);
+        }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.ForEachStatement fs) {
+            return analyzeForEach(fs, scope, attribution);
+        }
         error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
                 "statement " + stmt.getClass().getSimpleName()
-                        + " is not supported in Milestone 2",
+                        + " is not supported in Milestone 4",
                 stmt.position());
         return false;
     }
@@ -512,6 +529,12 @@ public final class SemanticAnalyzer {
         if (expr instanceof io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
             return analyzeNewObject(news, scope, attribution);
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.NewArrayExpression na) {
+            return analyzeNewArray(na, scope, attribution);
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.ArrayAccessExpression aa) {
+            return analyzeArrayAccess(aa, scope, attribution);
+        }
         if (expr instanceof UnaryExpression unary) {
             return analyzeUnary(unary, scope, attribution);
         }
@@ -593,7 +616,8 @@ public final class SemanticAnalyzer {
         return true;
     }
 
-    /** Resolves an unqualified method call {@code m(args)} as {@code this.m(args)}. */
+    /** Resolves an unqualified method call: a static method of the own
+     * class, else {@code this.m(args)} for instance methods. */
     private boolean analyzeImplicitThisCall(MethodInvocationExpression call, Scope scope,
                                             Attribution attribution) {
         // constructor chaining: super(...) / this(...)
@@ -646,12 +670,7 @@ public final class SemanticAnalyzer {
                     new TypeDescriptor(params + "V"));
             return true;
         }
-        if (isStaticMethod) {
-            error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
-                    "cannot call instance method '" + call.name() + "' from a static context",
-                    call.position());
-            return false;
-        }
+        // compute the parameter descriptor first
         StringBuilder params = new StringBuilder("(");
         for (Expression arg : call.arguments()) {
             boolean argOk = analyzeExpression(arg, scope, attribution);
@@ -672,6 +691,23 @@ public final class SemanticAnalyzer {
             error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
                     "no method '" + call.name() + "' with parameters " + params
                             + " in " + symbols.internalName() + " or its superclasses",
+                    call.position());
+            return false;
+        }
+        // unqualified STATIC method of the own class: invokestatic, no this
+        if (method.isStatic()) {
+            String returnDescriptor = method.descriptor()
+                    .substring(method.descriptor().indexOf(')') + 1);
+            attribution.put(call, new TypeDescriptor(returnDescriptor));
+            attribution.put("callDescriptor:" + System.identityHashCode(call),
+                    new TypeDescriptor(method.descriptor()));
+            attribution.put("staticSelfCall:" + System.identityHashCode(call),
+                    TypeDescriptor.BOOLEAN);
+            return true;
+        }
+        if (isStaticMethod) {
+            error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                    "cannot call instance method '" + call.name() + "' from a static context",
                     call.position());
             return false;
         }
@@ -716,6 +752,170 @@ public final class SemanticAnalyzer {
         } catch (IOException e) {
             throw new UncheckedIOException(e);
         }
+    }
+
+    // ------------------------------------------------------------------
+    // M4: arrays, throw, try/catch, foreach
+
+    /** {@code new T[expr]}: element type + int dimension. */
+    private boolean analyzeNewArray(io.jocompiler.frontend.ast.expr.NewArrayExpression na,
+                                    Scope scope, Attribution attribution) {
+        if (na.dimensions().size() != 1) {
+            error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                    "multi-dimensional arrays are not supported in Milestone 4", na.position());
+            return false;
+        }
+        boolean ok = analyzeExpression(na.dimensions().get(0), scope, attribution);
+        TypeDescriptor sizeType = attribution.get(na.dimensions().get(0));
+        if (ok && !"I".equals(sizeType == null ? null : sizeType.descriptor())
+                && !"C".equals(sizeType == null ? null : sizeType.descriptor())
+                && !"B".equals(sizeType == null ? null : sizeType.descriptor())
+                && !"S".equals(sizeType == null ? null : sizeType.descriptor())) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "array size must be an int, found " + sizeType, na.dimensions().get(0).position());
+            return false;
+        }
+        TypeDescriptor element = sourceTypeToDescriptor(na.elementType().name(), 0);
+        attribution.put(na, TypeDescriptor.arrayOf(element));
+        return ok;
+    }
+
+    /** {@code array[index]}: element type; also {@code array.length}. */
+    private boolean analyzeArrayAccess(io.jocompiler.frontend.ast.expr.ArrayAccessExpression aa,
+                                       Scope scope, Attribution attribution) {
+        boolean ok = analyzeExpression(aa.array(), scope, attribution);
+        TypeDescriptor arrayType = attribution.get(aa.array());
+        if (!ok) {
+            return false;
+        }
+        if (arrayType == null || !arrayType.descriptor().startsWith("[")) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "not an array: " + arrayType, aa.array().position());
+            return false;
+        }
+        boolean indexOk = analyzeExpression(aa.index(), scope, attribution);
+        TypeDescriptor indexType = attribution.get(aa.index());
+        if (indexOk && (indexType == null || !isIntegral(indexType))) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "array index must be an int, found " + indexType, aa.index().position());
+            return false;
+        }
+        String element = arrayType.descriptor().substring(1);
+        attribution.put(aa, new TypeDescriptor(element));
+        return indexOk;
+    }
+
+    /** try/catch/finally: bodies plus catch variables as locals. */
+    private boolean analyzeTry(io.jocompiler.frontend.ast.stmt.TryStatement ts, Scope scope,
+                              Attribution attribution) {
+        boolean ok = analyzeStatement(ts.tryBody(), new Scope(scope), attribution);
+        for (var c : ts.catches()) {
+            Scope catchScope = new Scope(scope);
+            String caughtName = resolveExceptionName(c.exceptionType().name());
+            TypeDescriptor caughtType = sourceTypeToDescriptor(caughtName,
+                    c.exceptionType().arrayDimensions());
+            if (!isThrowable(caughtType)) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "catch type " + c.exceptionType().name() + " is not a Throwable",
+                        c.exceptionType().position());
+                ok = false;
+            }
+            Scope.LocalVariable variable = new Scope.LocalVariable(c.variableName(),
+                    caughtType, nextLocalSlot);
+            variable.markAssigned();
+            nextLocalSlot += variable.isTwoSlot() ? 2 : 1;
+            maxLocals = Math.max(maxLocals, nextLocalSlot);
+            catchScope.declare(variable);
+            ok &= analyzeStatement(c.body(), catchScope, attribution);
+        }
+        if (ts.finallyBody() != null) {
+            ok &= analyzeStatement(ts.finallyBody(), new Scope(scope), attribution);
+        }
+        return ok;
+    }
+
+    /** for (T x : array): iteration over arrays (collections arrive in M5+). */
+    private boolean analyzeForEach(io.jocompiler.frontend.ast.stmt.ForEachStatement fs,
+                                   Scope scope, Attribution attribution) {
+        boolean ok = analyzeExpression(fs.iterable(), scope, attribution);
+        TypeDescriptor iterableType = attribution.get(fs.iterable());
+        if (!ok) {
+            return false;
+        }
+        if (iterableType == null || !iterableType.descriptor().startsWith("[")) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "can only iterate over arrays in Milestone 4 (found " + iterableType + ")",
+                    fs.iterable().position());
+            return false;
+        }
+        TypeDescriptor element = new TypeDescriptor(iterableType.descriptor().substring(1));
+        TypeDescriptor variableType = sourceTypeToDescriptor(fs.variableType().name(),
+                fs.variableType().arrayDimensions());
+        if (!isAssignable(variableType, element)) {
+            error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                    "cannot assign element " + element + " to loop variable "
+                            + fs.variableType().name(),
+                    fs.position());
+            return false;
+        }
+        Scope loopScope = new Scope(scope);
+        Scope.LocalVariable variable = new Scope.LocalVariable(fs.variableName(), variableType,
+                nextLocalSlot);
+        variable.markAssigned();
+        nextLocalSlot += variable.isTwoSlot() ? 2 : 1;
+        maxLocals = Math.max(maxLocals, nextLocalSlot);
+        loopScope.declare(variable);
+        // index variable for lowering
+        Scope.LocalVariable index = new Scope.LocalVariable("$index" + System.identityHashCode(fs),
+                TypeDescriptor.INT, nextLocalSlot);
+        index.markAssigned();
+        nextLocalSlot += 1;
+        maxLocals = Math.max(maxLocals, nextLocalSlot);
+        loopScope.declare(index);
+        attribution.put("foreachIndex:" + System.identityHashCode(fs),
+                new TypeDescriptor(String.valueOf(index.slot())));
+        attribution.put("foreachArray:" + System.identityHashCode(fs),
+                new TypeDescriptor(String.valueOf(variable.slot())));
+        return analyzeStatement(fs.body(), loopScope, attribution);
+    }
+
+    /** Resolves a simple exception name to its java.lang internal form. */
+    private String resolveExceptionName(String name) {
+        if (name == null) {
+            return "java/lang/Throwable";
+        }
+        if (name.contains(".")) {
+            return name.replace('.', '/');
+        }
+        if (classpathLookup("java/lang/" + name) != null) {
+            return "java/lang/" + name;
+        }
+        return name;
+    }
+
+    /** True when the type is java.lang.Throwable or a subtype. */
+    private boolean isThrowable(TypeDescriptor type) {
+        if (type == null || !type.isReference()) {
+            return false;
+        }
+        String name = type.internalClassName();
+        if (name == null) {
+            return false;
+        }
+        String ancestor = name;
+        int depth = 0;
+        while (ancestor != null && depth < 64) {
+            if (ancestor.equals("java/lang/Throwable")) {
+                return true;
+            }
+            ClassMetadata metadata = classpathLookup(ancestor);
+            if (metadata == null) {
+                return false;
+            }
+            ancestor = metadata.superName();
+            depth++;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
@@ -991,6 +1191,16 @@ public final class SemanticAnalyzer {
             return false;
         }
         TypeDescriptor receiverType = attribution.get(fa.receiver());
+        // array .length is an array-length access, not a field
+        if (receiverType != null && receiverType.descriptor().startsWith("[")) {
+            if ("length".equals(fa.name())) {
+                attribution.put(fa, TypeDescriptor.INT);
+                return true;
+            }
+            error(DiagnosticCode.SEM_UNDEFINED_SYMBOL,
+                    "arrays have no member '" + fa.name() + "'", fa.position());
+            return false;
+        }
         if (receiverType == null || receiverType.internalClassName() == null) {
             error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
                     "cannot access field '" + fa.name() + "' on non-class receiver", fa.position());

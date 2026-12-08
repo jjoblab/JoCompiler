@@ -121,7 +121,7 @@ public class ParserTest {
         parse("class C { void m() { try { } finally { } } }", reporter);
         assertTrue(reporter.hasErrors());
         boolean hasUnsupported = reporter.all().stream()
-                .anyMatch(d -> d.message().contains("Milestone"));
+                .anyMatch(d -> d.message().contains("not supported"));
         assertTrue("expected an explicit unsupported-feature message", hasUnsupported);
     }
 

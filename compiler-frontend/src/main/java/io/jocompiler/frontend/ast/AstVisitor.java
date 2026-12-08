@@ -103,4 +103,14 @@ public interface AstVisitor<R, P> {
     R visitContinueStatement(io.jocompiler.frontend.ast.stmt.ContinueStatement node, P param);
 
     R visitSwitchStatement(io.jocompiler.frontend.ast.stmt.SwitchStatement node, P param);
+
+    R visitThrowStatement(io.jocompiler.frontend.ast.stmt.ThrowStatement node, P param);
+
+    R visitTryStatement(io.jocompiler.frontend.ast.stmt.TryStatement node, P param);
+
+    R visitForEachStatement(io.jocompiler.frontend.ast.stmt.ForEachStatement node, P param);
+
+    R visitNewArrayExpression(io.jocompiler.frontend.ast.expr.NewArrayExpression node, P param);
+
+    R visitArrayAccessExpression(io.jocompiler.frontend.ast.expr.ArrayAccessExpression node, P param);
 }
