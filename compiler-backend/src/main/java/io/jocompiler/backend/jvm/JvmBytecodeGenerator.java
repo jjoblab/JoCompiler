@@ -192,11 +192,11 @@ public final class JvmBytecodeGenerator {
 
     private byte[] defaultConstructorCode() {
         BytecodeEmitter emitter = new BytecodeEmitter(pool);
-        // push `this` (slot 0) for the simulation, then emit aload_0
-        emitter.declareLocal(0, "Ljava/lang/Object;");
+        emitter.declareLocal(0, "L" + superInternalName + ";");
         emitter.emit(0x2a, "aload_0");
         emitter.pushRaw(1); // this reference on the stack
-        emitter.emitInvokeSpecial("java/lang/Object", "<init>", "()V");
+        // the default constructor calls the REAL super class constructor
+        emitter.emitInvokeSpecial(superInternalName, "<init>", "()V");
         emitter.emit(BytecodeEmitter.RETURN, "return");
         return emitter.assemble();
     }
@@ -773,6 +773,19 @@ public final class JvmBytecodeGenerator {
     private void generateAssignment(Expression target, Expression value,
                                     String extraOperator, BytecodeEmitter emitter,
                                     Map<String, Integer> localSlots) {
+        // this.value = expr (field access target): receiver, value, putfield
+        if (target instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa
+                && !(fa.receiver() instanceof IdentifierExpression rid
+                     && !localSlots.containsKey(rid.name()))) {
+            generateExpression(fa.receiver(), emitter, localSlots);
+            generateExpression(value, emitter, localSlots);
+            emitConversionTo(emitter, typeOf(value), typeOf(target).descriptor());
+            String owner = resolveOwner(fa.receiver());
+            emitter.emitPutField(owner, fa.name(), typeOf(target).descriptor());
+            // as an expression, an assignment has the assigned value
+            generateExpression(target, emitter, localSlots);
+            return;
+        }
         if (target instanceof IdentifierExpression id) {
             Integer slot = localSlots.get(id.name());
             if (slot != null) {
@@ -1365,6 +1378,9 @@ public final class JvmBytecodeGenerator {
     }
 
     private TypeDescriptor sourceTypeToDescriptor(String name, int dims) {
+        if (name == null) {
+            return TypeDescriptor.OBJECT; // error-recovery artifact
+        }
         TypeDescriptor base = switch (name) {
             case "void" -> TypeDescriptor.VOID;
             case "int" -> TypeDescriptor.INT;

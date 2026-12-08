@@ -190,6 +190,9 @@ public final class ClassSymbolTable {
     }
 
     private String descriptorOf(String typeName, int dims) {
+        if (typeName == null) {
+            return "Ljava/lang/Object;"; // recovery: malformed member
+        }
         String base = switch (typeName) {
             case "void" -> "V";
             case "int" -> "I";
