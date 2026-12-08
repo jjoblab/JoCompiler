@@ -61,6 +61,15 @@ public final class SemanticAnalyzer {
     /** Return type of the method under analysis (checked by return statements). */
     private TypeDescriptor currentReturnType = TypeDescriptor.VOID;
 
+    /** Symbol table of the class under analysis. */
+    private ClassSymbolTable symbols;
+
+    /** True while analysing a static method. */
+    private boolean isStaticMethod;
+
+    /** True while analysing the first statement of a constructor body. */
+    private boolean inConstructorBody;
+
     /** Call-site metadata keyed by AST identity: resolved descriptor. */
     private final Map<Object, TypeDescriptor> callDescriptors = new HashMap<>();
 
@@ -79,7 +88,32 @@ public final class SemanticAnalyzer {
         if (unit.type() == null) {
             return false; // parse already failed
         }
+        String internalName = (unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/")
+                + unit.type().name();
+        this.symbols = new ClassSymbolTable(unit.type(), internalName, classpath);
         boolean ok = true;
+        // constructors: analyse bodies; the first statement may be an
+        // explicit this(...)/super(...) call, analysed as an expression
+        for (var ctor : unit.type().constructors()) {
+            isStaticMethod = false;
+            inConstructorBody = true;
+            nextLocalSlot = 1; // slot 0 = this
+            maxLocals = 1;
+            Scope scope = new Scope(null);
+            for (var parameter : ctor.parameters()) {
+                TypeDescriptor type = sourceTypeToDescriptor(parameter.type().name(),
+                        parameter.type().arrayDimensions());
+                Scope.LocalVariable variable = new Scope.LocalVariable(parameter.name(),
+                        type, nextLocalSlot);
+                variable.markAssigned();
+                scope.declare(variable);
+                nextLocalSlot += variable.isTwoSlot() ? 2 : 1;
+            }
+            maxLocals = Math.max(maxLocals, nextLocalSlot);
+            currentReturnType = TypeDescriptor.VOID;
+            ok &= analyzeBlock(ctor.body(), scope, attribution);
+            inConstructorBody = false;
+        }
         for (var method : unit.type().methods()) {
             if (method.body() == null) {
                 continue;
@@ -87,6 +121,7 @@ public final class SemanticAnalyzer {
             if ("main".equals(method.name()) && method.parameters().size() == 1) {
                 ok &= checkMainMethod(method);
             }
+            isStaticMethod = method.hasModifier(Modifier.STATIC);
             nextLocalSlot = method.hasModifier(Modifier.STATIC) ? 0 : 1;
             maxLocals = Math.max(1, nextLocalSlot);
             Scope scope = new Scope(null);
@@ -332,7 +367,23 @@ public final class SemanticAnalyzer {
                         new TypeDescriptor(String.valueOf(variable.slot())));
                 return true;
             }
-            // 2) class of the java.lang default import (System...)
+            // 2) instance field of the class (implicit this.x)
+            if (!isStaticMethod) {
+                ClassSymbolTable.Member field = symbols.resolveField(id.name());
+                if (field != null && !field.isStatic()) {
+                    attribution.put(id, new TypeDescriptor(field.descriptor()));
+                    attribution.put("implicitThis:" + System.identityHashCode(id),
+                            TypeDescriptor.BOOLEAN);
+                    return true;
+                }
+            }
+            // 3) static field of the own class (simple name)
+            ClassSymbolTable.Member staticField = symbols.resolveField(id.name());
+            if (staticField != null && staticField.isStatic()) {
+                attribution.put(id, new TypeDescriptor(staticField.descriptor()));
+                return true;
+            }
+            // 4) class of the java.lang default import (System...)
             String candidate = "java/lang/" + id.name();
             ClassMetadata cls = lookup(candidate);
             if (cls != null) {
@@ -449,6 +500,18 @@ public final class SemanticAnalyzer {
             attribution.put(io, TypeDescriptor.BOOLEAN);
             return ok;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.ThisExpression) {
+            if (isStaticMethod) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "'this' cannot be used in a static context", expr.position());
+                return false;
+            }
+            attribution.put(expr, TypeDescriptor.ofClass(symbols.internalName()));
+            return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
+            return analyzeNewObject(news, scope, attribution);
+        }
         if (expr instanceof UnaryExpression unary) {
             return analyzeUnary(unary, scope, attribution);
         }
@@ -459,6 +522,9 @@ public final class SemanticAnalyzer {
             return analyzeFieldAccess(fa, scope, attribution);
         }
         if (expr instanceof MethodInvocationExpression call) {
+            if (call.receiver() == null) {
+                return analyzeImplicitThisCall(call, scope, attribution);
+            }
             return analyzeMethodCall(call, scope, attribution);
         }
         error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
@@ -466,6 +532,190 @@ public final class SemanticAnalyzer {
                         + " is not supported in Milestone 2",
                 expr.position());
         return false;
+    }
+
+    // ------------------------------------------------------------------
+    // M3: new objects, implicit-this calls, instance fields
+
+    /** Resolves {@code new T(args)} against constructors of T. */
+    private boolean analyzeNewObject(io.jocompiler.frontend.ast.expr.NewObjectExpression news,
+                                     Scope scope, Attribution attribution) {
+        String typeName = news.typeName();
+        String internalName = resolveClassName(typeName);
+        if (internalName == null) {
+            error(DiagnosticCode.SEM_UNDEFINED_TYPE,
+                    "class " + typeName + " is not on the classpath", news.position());
+            return false;
+        }
+        // attribute the arguments first
+        StringBuilder params = new StringBuilder("(");
+        for (Expression arg : news.arguments()) {
+            boolean argOk = analyzeExpression(arg, scope, attribution);
+            if (!argOk) {
+                return false;
+            }
+            TypeDescriptor argType = attribution.get(arg);
+            if (argType == null) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "argument type could not be determined", arg.position());
+                return false;
+            }
+            params.append(argType.descriptor());
+        }
+        params.append(")");
+
+        // constructor resolution: own class (compiled) or classpath
+        String ctorDescriptor = null;
+        if (internalName.equals(symbols.internalName())) {
+            // constructors are analysed by the backend directly; accept the
+            // exact parameter match from the AST later
+            ctorDescriptor = params + "V";
+        } else {
+            for (ClassMetadata.Member ctor : symbols.constructorsOf(internalName)) {
+                String ctorParams = ctor.descriptor()
+                        .substring(0, ctor.descriptor().indexOf(')') + 1);
+                if (ctorParams.equals(params.toString())
+                        || (ctorParams.equals("(Ljava/lang/String;)")
+                            && params.toString().startsWith("(Ljava/lang/String;"))) {
+                    ctorDescriptor = ctor.descriptor();
+                    break;
+                }
+            }
+        }
+        if (ctorDescriptor == null) {
+            error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                    "no constructor of " + typeName + " for " + params, news.position());
+            return false;
+        }
+        attribution.put(news, TypeDescriptor.ofClass(internalName));
+        attribution.put("newCtor:" + System.identityHashCode(news),
+                new TypeDescriptor(ctorDescriptor));
+        return true;
+    }
+
+    /** Resolves an unqualified method call {@code m(args)} as {@code this.m(args)}. */
+    private boolean analyzeImplicitThisCall(MethodInvocationExpression call, Scope scope,
+                                            Attribution attribution) {
+        // constructor chaining: super(...) / this(...)
+        if (call.name().equals("super") || call.name().equals("this")) {
+            if (!inConstructorBody) {
+                error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                        "'" + call.name() + "(...)' is only allowed as the first statement of a constructor",
+                        call.position());
+                return false;
+            }
+            StringBuilder params = new StringBuilder("(");
+            for (Expression arg : call.arguments()) {
+                boolean argOk = analyzeExpression(arg, scope, attribution);
+                if (!argOk) {
+                    return false;
+                }
+                TypeDescriptor argType = attribution.get(arg);
+                if (argType == null) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "argument type could not be determined", arg.position());
+                    return false;
+                }
+                params.append(argType.descriptor());
+            }
+            params.append(")");
+            // resolve against the super class constructors (classpath or self)
+            String target = call.name().equals("super") ? symbols.superInternalName()
+                    : symbols.internalName();
+            boolean found = false;
+            if (target.equals(symbols.internalName())) {
+                // this(...): checked against own constructors via the AST in the engine
+                found = true;
+            } else {
+                for (ClassMetadata.Member ctor : symbols.constructorsOf(target)) {
+                    String ctorParams = ctor.descriptor()
+                            .substring(0, ctor.descriptor().indexOf(')') + 1);
+                    if (ctorParams.equals(params.toString())) {
+                        found = true;
+                        break;
+                    }
+                }
+            }
+            if (!found) {
+                error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                        "no constructor " + params + " in " + target, call.position());
+                return false;
+            }
+            attribution.put(call, TypeDescriptor.VOID);
+            attribution.put("ctorCall:" + System.identityHashCode(call),
+                    new TypeDescriptor(params + "V"));
+            return true;
+        }
+        if (isStaticMethod) {
+            error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                    "cannot call instance method '" + call.name() + "' from a static context",
+                    call.position());
+            return false;
+        }
+        StringBuilder params = new StringBuilder("(");
+        for (Expression arg : call.arguments()) {
+            boolean argOk = analyzeExpression(arg, scope, attribution);
+            if (!argOk) {
+                return false;
+            }
+            TypeDescriptor argType = attribution.get(arg);
+            if (argType == null) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "argument type could not be determined", arg.position());
+                return false;
+            }
+            params.append(argType.descriptor());
+        }
+        params.append(")");
+        ClassSymbolTable.Member method = symbols.resolveMethod(call.name(), params.toString());
+        if (method == null) {
+            error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                    "no method '" + call.name() + "' with parameters " + params
+                            + " in " + symbols.internalName() + " or its superclasses",
+                    call.position());
+            return false;
+        }
+        String returnDescriptor = method.descriptor()
+                .substring(method.descriptor().indexOf(')') + 1);
+        attribution.put(call, new TypeDescriptor(returnDescriptor));
+        attribution.put("callDescriptor:" + System.identityHashCode(call),
+                new TypeDescriptor(method.descriptor()));
+        attribution.put("implicitThis:" + System.identityHashCode(call),
+                TypeDescriptor.BOOLEAN); // marker used by the generator
+        return true;
+    }
+
+    /** Class-name resolution: the class under compilation, then same
+     * package, then java.lang, then qualified names. */
+    private String resolveClassName(String typeName) {
+        // the class currently being compiled first
+        String simpleSelf = symbols.internalName()
+                .substring(symbols.internalName().lastIndexOf('/') + 1);
+        if (typeName.equals(simpleSelf) || typeName.equals(symbols.internalName())) {
+            return symbols.internalName();
+        }
+        String pkg = symbols.internalName().contains("/")
+                ? symbols.internalName().substring(0, symbols.internalName().lastIndexOf('/')) + "/"
+                : "";
+        if (pkg.isEmpty() ? classpathLookup(typeName) != null
+                : classpathLookup(pkg + typeName) != null) {
+            return pkg.isEmpty() ? typeName : pkg + typeName;
+        }
+        if (classpathLookup("java/lang/" + typeName) != null) {
+            return "java/lang/" + typeName;
+        }
+        if (typeName.contains(".")) {
+            return typeName.replace('.', '/');
+        }
+        return null;
+    }
+
+    private ClassMetadata classpathLookup(String internalName) {
+        try {
+            return classpath.lookup(internalName);
+        } catch (IOException e) {
+            throw new UncheckedIOException(e);
+        }
     }
 
     // ------------------------------------------------------------------
@@ -693,6 +943,29 @@ public final class SemanticAnalyzer {
         if (tPrimitive && vPrimitive) {
             return rankOf(t) >= rankOf(v);
         }
+        // reference assignability: identical, or value's class is a subtype
+        // of target's class (walks the classpath hierarchy)
+        if (t.startsWith("L") && v.startsWith("L")) {
+            if (t.equals(v)) {
+                return true;
+            }
+            String targetClass = t.substring(1, t.length() - 1);
+            String valueClass = v.substring(1, v.length() - 1);
+            String ancestor = valueClass;
+            int depth = 0;
+            while (ancestor != null && depth < 64) {
+                if (ancestor.equals(targetClass)) {
+                    return true;
+                }
+                ClassMetadata metadata = classpathLookup(ancestor);
+                if (metadata == null) {
+                    return false;
+                }
+                ancestor = metadata.superName();
+                depth++;
+            }
+            return false;
+        }
         return target.descriptor().equals(value.descriptor());
     }
 
@@ -724,6 +997,17 @@ public final class SemanticAnalyzer {
             return false;
         }
         String owner = receiverType.internalClassName();
+        // the class under compilation resolves through the symbol table
+        if (owner.equals(symbols.internalName())) {
+            ClassSymbolTable.Member field = symbols.resolveField(fa.name());
+            if (field == null) {
+                error(DiagnosticCode.SEM_UNDEFINED_SYMBOL,
+                        "no field '" + fa.name() + "' in " + owner, fa.position());
+                return false;
+            }
+            attribution.put(fa, new TypeDescriptor(field.descriptor()));
+            return true;
+        }
         ClassMetadata ownerClass = lookup(owner);
         if (ownerClass == null) {
             error(DiagnosticCode.CP_CLASS_NOT_FOUND,
@@ -764,6 +1048,37 @@ public final class SemanticAnalyzer {
             return false;
         }
         String owner = receiverType.internalClassName();
+        if (owner.equals(symbols.internalName())) {
+            // method on an instance of the class under compilation
+            StringBuilder params = new StringBuilder("(");
+            for (Expression arg : call.arguments()) {
+                boolean argOk = analyzeExpression(arg, scope, attribution);
+                if (!argOk) {
+                    return false;
+                }
+                TypeDescriptor argType = attribution.get(arg);
+                if (argType == null) {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "argument type could not be determined", arg.position());
+                    return false;
+                }
+                params.append(argType.descriptor());
+            }
+            params.append(")");
+            ClassSymbolTable.Member method = symbols.resolveMethod(call.name(), params.toString());
+            if (method == null) {
+                error(DiagnosticCode.SEM_INVALID_METHOD_CALL,
+                        "no method '" + call.name() + "' with parameters " + params
+                                + " in " + owner, call.position());
+                return false;
+            }
+            String returnDescriptor = method.descriptor()
+                    .substring(method.descriptor().indexOf(')') + 1);
+            attribution.put(call, new TypeDescriptor(returnDescriptor));
+            attribution.put("callDescriptor:" + System.identityHashCode(call),
+                    new TypeDescriptor(method.descriptor()));
+            return true;
+        }
         ClassMetadata ownerClass = lookup(owner);
         if (ownerClass == null) {
             error(DiagnosticCode.CP_CLASS_NOT_FOUND,

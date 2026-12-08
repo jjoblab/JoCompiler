@@ -80,13 +80,38 @@ public final class JvmBytecodeGenerator {
      *
      * @param sourceFileName file name for the SourceFile attribute
      */
-    public byte[] generate(CompilationUnit unit, String sourceFileName) {
-        String internalName = internalNameOf(unit);
-        ClassFileWriter writer = new ClassFileWriter(targetVersion, internalName,
-                "java/lang/Object", 0x0021, sourceFileName, pool);
+    private String internalClassName; // class under generation
+    private String superInternalName = "java/lang/Object";
 
-        writer.addMethod(0x0001, "<init>", "()V",
-                defaultConstructorCode(), 1, 1, new int[0]);
+    public byte[] generate(CompilationUnit unit, String sourceFileName) {
+        internalClassName = internalNameOf(unit);
+        superInternalName = unit.type().superName() == null ? "java/lang/Object"
+                : resolveSuperOf(unit.type().superName(), unit);
+
+        ClassFileWriter writer = new ClassFileWriter(targetVersion, internalClassName,
+                superInternalName, 0x0021, sourceFileName, pool);
+
+        // fields
+        for (var field : unit.type().fields()) {
+            String descriptor = sourceTypeToDescriptor(field.type().name(),
+                    field.type().arrayDimensions()).descriptor();
+            writer.addField(fieldAccessFlags(field), field.variables().get(0).name(), descriptor);
+        }
+
+        // constructors: default when none declared, else the declared ones
+        if (unit.type().constructors().isEmpty()) {
+            writer.addMethod(0x0001, "<init>", "()V",
+                    defaultConstructorCode(), 1, 1, new int[0]);
+        } else {
+            for (var ctor : unit.type().constructors()) {
+                String descriptor = constructorDescriptorOf(ctor);
+                MethodResult result = generateConstructorBody(ctor, descriptor,
+                        unit.type().fields());
+                writer.addMethod(constructorAccessFlags(ctor), "<init>", descriptor,
+                        result.code, result.maxStack, result.maxLocals, result.lineNumbers,
+                        result.stackMapTable);
+            }
+        }
 
         for (var method : unit.type().methods()) {
             if (method.body() == null) {
@@ -100,6 +125,63 @@ public final class JvmBytecodeGenerator {
         }
 
         return writer.toByteArray();
+    }
+
+    /**
+     * Resolves the super class internal name: the super class is a class of
+     * the same compilation batch (same package) or a fully qualified name;
+     * java.lang is NOT the default for super classes (Animal extends Animal,
+     * not java.lang.Animal).
+     */
+    private String resolveSuperOf(String superName, CompilationUnit unit) {
+        if (superName.contains(".")) {
+            return superName.replace('.', '/');
+        }
+        String pkg = unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/";
+        return pkg + superName;
+    }
+
+    private String constructorDescriptorOf(io.jocompiler.frontend.ast.ConstructorDeclaration ctor) {
+        StringBuilder sb = new StringBuilder("(");
+        for (var p : ctor.parameters()) {
+            sb.append(sourceTypeToDescriptor(p.type().name(), p.type().arrayDimensions()).descriptor());
+        }
+        sb.append(")V");
+        return sb.toString();
+    }
+
+    private int constructorAccessFlags(io.jocompiler.frontend.ast.ConstructorDeclaration ctor) {
+        int flags = 0;
+        if (ctor.hasModifier(Modifier.PUBLIC)) {
+            flags |= 0x0001;
+        }
+        if (ctor.hasModifier(Modifier.PRIVATE)) {
+            flags |= 0x0002;
+        }
+        if (ctor.hasModifier(Modifier.PROTECTED)) {
+            flags |= 0x0004;
+        }
+        return flags == 0 ? 0x0000 : flags;
+    }
+
+    private int fieldAccessFlags(io.jocompiler.frontend.ast.FieldDeclaration field) {
+        int flags = 0;
+        if (field.hasModifier(Modifier.PUBLIC)) {
+            flags |= 0x0001;
+        }
+        if (field.hasModifier(Modifier.PRIVATE)) {
+            flags |= 0x0002;
+        }
+        if (field.hasModifier(Modifier.PROTECTED)) {
+            flags |= 0x0004;
+        }
+        if (field.hasModifier(Modifier.STATIC)) {
+            flags |= 0x0008;
+        }
+        if (field.hasModifier(Modifier.FINAL)) {
+            flags |= 0x0010;
+        }
+        return flags;
     }
 
     private String internalNameOf(CompilationUnit unit) {
@@ -117,6 +199,103 @@ public final class JvmBytecodeGenerator {
         emitter.emitInvokeSpecial("java/lang/Object", "<init>", "()V");
         emitter.emit(BytecodeEmitter.RETURN, "return");
         return emitter.assemble();
+    }
+
+    // ------------------------------------------------------------------
+    // Constructors
+
+    /**
+     * Generates a constructor body: implicit {@code super(...)} call (or the
+     * explicit one when the body starts with a this/super constructor
+     * invocation), then the field initializers of the class.
+     */
+    private MethodResult generateConstructorBody(
+            io.jocompiler.frontend.ast.ConstructorDeclaration ctor, String descriptor,
+            java.util.List<io.jocompiler.frontend.ast.FieldDeclaration> fields) {
+        BytecodeEmitter emitter = new BytecodeEmitter(pool);
+        emitter.reserveLocals(parameterDescriptorsOf(ctor), true);
+
+        Map<String, Integer> localSlots = new HashMap<>();
+        int slot = 1; // slot 0 = this
+        for (var p : ctor.parameters()) {
+            String d = sourceTypeToDescriptor(p.type().name(), p.type().arrayDimensions()).descriptor();
+            localSlots.put(p.name(), slot);
+            slot += d.equals("J") || d.equals("D") ? 2 : 1;
+        }
+        loops.clear();
+        boolean explicitCtorCall = false;
+        var statements = ctor.body().statements();
+        if (!statements.isEmpty()) {
+            var first = statements.get(0);
+            if (first instanceof ExpressionStatement es
+                    && es.expression() instanceof io.jocompiler.frontend.ast.expr.MethodInvocationExpression call
+                    && (call.name().equals("super") || call.name().equals("this"))
+                    && call.receiver() == null) {
+                // explicit super(...) / this(...): lower to invokespecial
+                emitter.emit(0x2a, "aload_0"); // only for super(); this() also pushes this
+                emitter.pushRaw(1);
+                for (Expression arg : call.arguments()) {
+                    generateExpression(arg, emitter, localSlots);
+                }
+                String targetDescriptor = ctorCallDescriptor(call);
+                emitter.emitInvokeSpecial(
+                        call.name().equals("super") ? superInternalName : internalClassName,
+                        "<init>", targetDescriptor);
+                explicitCtorCall = true;
+                // note: statements list is immutable; remaining statements follow
+            }
+        }
+        if (!explicitCtorCall) {
+            // implicit super()
+            emitter.emit(0x2a, "aload_0");
+            emitter.pushRaw(1);
+            emitter.emitInvokeSpecial(superInternalName, "<init>", "()V");
+        }
+        // field initializers (instance fields only)
+        for (var field : fields) {
+            if (field.hasModifier(Modifier.STATIC)) {
+                continue; // static init handled by <clinit> later (M3 subset: in ctor? no)
+            }
+            String fieldDescriptor = sourceTypeToDescriptor(field.type().name(),
+                    field.type().arrayDimensions()).descriptor();
+            for (var v : field.variables()) {
+                if (v.initializer() == null) {
+                    continue;
+                }
+                emitter.emit(0x2a, "aload_0");
+                emitter.pushRaw(1);
+                generateExpression(v.initializer(), emitter, localSlots);
+                emitter.emitPutField(internalClassName, v.name(), fieldDescriptor);
+            }
+        }
+        // remaining constructor statements (skipping the explicit ctor call)
+        int start = explicitCtorCall ? 1 : 0;
+        for (int i = start; i < statements.size(); i++) {
+            generateStatement(statements.get(i), emitter, localSlots);
+        }
+        emitter.emitReturn("V");
+
+        return new MethodResult(emitter.assemble(), emitter.maxStack(), emitter.maxLocals(),
+                emitter.lineNumberPairs(), emitter.stackMapTable());
+    }
+
+    private String ctorCallDescriptor(io.jocompiler.frontend.ast.expr.MethodInvocationExpression call) {
+        StringBuilder sb = new StringBuilder("(");
+        for (Expression arg : call.arguments()) {
+            sb.append(typeOf(arg).descriptor());
+        }
+        sb.append(")V");
+        return sb.toString();
+    }
+
+    private java.util.List<String> parameterDescriptorsOf(
+            io.jocompiler.frontend.ast.ConstructorDeclaration ctor) {
+        java.util.List<String> descriptors = new java.util.ArrayList<>();
+        for (var p : ctor.parameters()) {
+            descriptors.add(sourceTypeToDescriptor(p.type().name(),
+                    p.type().arrayDimensions()).descriptor());
+        }
+        return descriptors;
     }
 
     // ------------------------------------------------------------------
@@ -142,9 +321,15 @@ public final class JvmBytecodeGenerator {
         }
         loops.clear();
         generateBlock(method.body(), emitter, localSlots);
-        // implicit return at the end of the method body
+        // implicit return at the end of the method body — unless the body
+        // already ends in a return statement
         String returnType = descriptor.substring(descriptor.indexOf(')') + 1);
-        emitter.emitReturn(returnType);
+        if (method.body().statements().isEmpty()
+                || !(method.body().statements()
+                        .get(method.body().statements().size() - 1)
+                        instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement)) {
+            emitter.emitReturn(returnType);
+        }
 
         return new MethodResult(emitter.assemble(), emitter.maxStack(), emitter.maxLocals(),
                 emitter.lineNumberPairs(), emitter.stackMapTable());
@@ -449,11 +634,18 @@ public final class JvmBytecodeGenerator {
             return;
         }
         if (expr instanceof IdentifierExpression id) {
-            // local variable or class name qualifier
+            // local variable or class name qualifier or implicit this.field
             Integer slot = localSlots.get(id.name());
             if (slot != null) {
                 String descriptor = typeOf(expr).descriptor();
                 emitter.emitLoadLocal(slot, descriptor);
+                return;
+            }
+            boolean implicitThisField = attribution.get(
+                    "implicitThis:" + System.identityHashCode(id)) != null;
+            if (implicitThisField) {
+                emitter.emitLoadLocal(0, "L" + internalClassName + ";");
+                emitter.emitGetField(internalClassName, id.name(), typeOf(expr).descriptor());
                 return;
             }
             // class-name qualifier (System): pushes nothing
@@ -500,14 +692,50 @@ public final class JvmBytecodeGenerator {
             generateBinary(bin, emitter, localSlots);
             return;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.ThisExpression) {
+            emitter.emitLoadLocal(0, "L" + internalClassName + ";");
+            return;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
+            // new T(args): NEW, dup, args, invokespecial T.<init>
+            String className = newObjectInternalName(news);
+            emitter.emitNew(className);
+            emitter.emit(0x59, "dup");
+            // the emitter's emitNew pushed one; dup pushes one more
+            emitter.pushRaw(1);
+            for (Expression arg : news.arguments()) {
+                generateExpression(arg, emitter, localSlots);
+            }
+            String ctorDescriptor = newCtorDescriptor(news);
+            emitter.emitInvokeSpecial(className, "<init>", ctorDescriptor);
+            return;
+        }
         if (expr instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa) {
             generateExpression(fa.receiver(), emitter, localSlots);
             String owner = resolveOwner(fa.receiver());
             TypeDescriptor fieldType = typeOf(fa);
-            emitter.emitGetStatic(owner, fa.name(), fieldType.descriptor());
+            boolean receiverIsClassQualifier = fa.receiver() instanceof IdentifierExpression id
+                    && !localSlots.containsKey(id.name());
+            if (receiverIsClassQualifier) {
+                emitter.emitGetStatic(owner, fa.name(), fieldType.descriptor());
+            } else {
+                emitter.emitGetField(owner, fa.name(), fieldType.descriptor());
+            }
             return;
         }
         if (expr instanceof MethodInvocationExpression call) {
+            boolean implicitThis = attribution.get(
+                    "implicitThis:" + System.identityHashCode(call)) != null;
+            if (implicitThis) {
+                emitter.emitLoadLocal(0, "L" + internalClassName + ";");
+                for (Expression arg : call.arguments()) {
+                    generateExpression(arg, emitter, localSlots);
+                }
+                String callDescriptor = attribution.get(
+                        "callDescriptor:" + System.identityHashCode(call)).descriptor();
+                emitter.emitInvokeVirtual(internalClassName, call.name(), callDescriptor);
+                return;
+            }
             generateExpression(call.receiver(), emitter, localSlots);
             int stackBase = 1; // receiver under the args
             for (Expression arg : call.arguments()) {
@@ -516,31 +744,62 @@ public final class JvmBytecodeGenerator {
             }
             String owner = resolveOwner(call.receiver());
             String callDescriptor = callDescriptor(call);
-            emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
+            boolean receiverIsClassQualifier = call.receiver() instanceof IdentifierExpression id
+                    && !localSlots.containsKey(id.name());
+            if (receiverIsClassQualifier) {
+                emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
+            } else {
+                emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
+            }
             return;
         }
         internalError("expression " + expr.getClass().getSimpleName()
                 + " is not implemented in the M2 generator", expr.position());
     }
 
-    /** Emits a plain or compound assignment to an identifier or field. */
+    /** Internal name of the class being instantiated. */
+    private String newObjectInternalName(io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
+        TypeDescriptor t = typeOf(news);
+        return t.internalClassName() != null ? t.internalClassName() : news.typeName().replace('.', '/');
+    }
+
+    /** Descriptor of the resolved constructor of a new-expression. */
+    private String newCtorDescriptor(io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
+        TypeDescriptor d = attribution.get("newCtor:" + System.identityHashCode(news));
+        return d != null ? d.descriptor() : "()V";
+    }
+
+    /** Emits a plain assignment to an identifier or field. */
     private void generateAssignment(Expression target, Expression value,
                                     String extraOperator, BytecodeEmitter emitter,
                                     Map<String, Integer> localSlots) {
-        generateExpression(value, emitter, localSlots);
-        emitConversionTo(emitter, typeOf(value), typeOf(target).descriptor());
         if (target instanceof IdentifierExpression id) {
             Integer slot = localSlots.get(id.name());
-            if (slot == null) {
-                internalError("assignment to unknown variable '" + id.name() + "'",
-                        target.position());
+            if (slot != null) {
+                generateExpression(value, emitter, localSlots);
+                emitConversionTo(emitter, typeOf(value), typeOf(target).descriptor());
+                emitter.emitStoreLocal(slot, typeOf(target).descriptor());
                 return;
             }
-            emitter.emitStoreLocal(slot, typeOf(target).descriptor());
+            boolean implicitThisField = attribution.get(
+                    "implicitThis:" + System.identityHashCode(id)) != null;
+            if (implicitThisField) {
+                // this first, then the value, then putfield; the assignment
+                // as an expression re-reads the field (javac-style)
+                emitter.emitLoadLocal(0, "L" + internalClassName + ";");
+                generateExpression(value, emitter, localSlots);
+                emitConversionTo(emitter, typeOf(value), typeOf(target).descriptor());
+                emitter.emitPutField(internalClassName, id.name(), typeOf(target).descriptor());
+                emitter.emitLoadLocal(0, "L" + internalClassName + ";");
+                emitter.emitGetField(internalClassName, id.name(), typeOf(target).descriptor());
+                return;
+            }
+            internalError("assignment to unknown variable '" + id.name() + "'",
+                    target.position());
             return;
         }
         internalError("assignment target " + target.getClass().getSimpleName()
-                + " is not implemented in the M2 generator (fields arrive in M3)",
+                + " is not implemented in the M3 generator",
                 target.position());
     }
 
@@ -548,12 +807,25 @@ public final class JvmBytecodeGenerator {
                                              BytecodeEmitter emitter,
                                              Map<String, Integer> localSlots) {
         if (!(assign.target() instanceof IdentifierExpression id)) {
-            internalError("compound assignment target must be a local variable in M2",
+            internalError("compound assignment target must be a variable in M3",
                     assign.position());
             return;
         }
         Integer slot = localSlots.get(id.name());
         if (slot == null) {
+            // implicit this.field += value
+            boolean implicitThisField = attribution.get(
+                    "implicitThis:" + System.identityHashCode(id)) != null;
+            if (implicitThisField) {
+                String fieldDescriptor = typeOf(assign.target()).descriptor();
+                emitter.emitLoadLocal(0, "L" + internalClassName + ";");
+                emitter.emitGetField(internalClassName, id.name(), fieldDescriptor);
+                generateExpression(assign.value(), emitter, localSlots);
+                emitConversionTo(emitter, typeOf(assign.value()), fieldDescriptor);
+                emitBinaryOperation(emitter, assign.operator(), fieldDescriptor);
+                emitter.emitPutField(internalClassName, id.name(), fieldDescriptor);
+                return;
+            }
             internalError("compound assignment to unknown variable '" + id.name() + "'",
                     assign.position());
             return;

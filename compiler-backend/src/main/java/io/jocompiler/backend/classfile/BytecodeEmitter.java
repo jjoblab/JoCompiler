@@ -44,6 +44,8 @@ public final class BytecodeEmitter {
     public static final int LDC2_W = 0x14;
     public static final int NEW = 0xbb;
     public static final int GETSTATIC = 0xb2;
+    public static final int GETFIELD = 0xb4;
+    public static final int PUTFIELD = 0xb5;
     public static final int INVOKEVIRTUAL = 0xb6;
     public static final int INVOKESPECIAL = 0xb7;
     public static final int RETURN = 0xb1;
@@ -355,6 +357,24 @@ public final class BytecodeEmitter {
         instructions.add(new Instruction(GETSTATIC, new int[]{poolIndex}, null,
                 "getstatic " + owner + "." + name));
         push(verificationTypeOf(descriptor), descriptor);
+    }
+
+    /** Emits {@code getfield}: pops the receiver, pushes the value. */
+    public void emitGetField(String owner, String name, String descriptor) {
+        pop();
+        int poolIndex = pool.fieldRef(owner, name, descriptor);
+        instructions.add(new Instruction(GETFIELD, new int[]{poolIndex}, null,
+                "getfield " + owner + "." + name));
+        push(verificationTypeOf(descriptor), descriptor);
+    }
+
+    /** Emits {@code putfield}: pops value and receiver. */
+    public void emitPutField(String owner, String name, String descriptor) {
+        pop();
+        pop();
+        int poolIndex = pool.fieldRef(owner, name, descriptor);
+        instructions.add(new Instruction(PUTFIELD, new int[]{poolIndex}, null,
+                "putfield " + owner + "." + name));
     }
 
     /** Emits {@code invokevirtual} and simulates its stack effect. */
@@ -684,7 +704,7 @@ public final class BytecodeEmitter {
         Label label = instruction.label();
         switch (instruction.opcode()) {
             case LDC -> writeU1(out, operands[0]);
-            case LDC2_W, GETSTATIC, INVOKEVIRTUAL, INVOKESPECIAL, NEW -> writeU2(out, operands[0]);
+            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW -> writeU2(out, operands[0]);
             case ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE, ASTORE ->
                 writeU1(out, operands[0]);
             case BIPUSH -> writeU1(out, operands[0]);
@@ -738,7 +758,7 @@ public final class BytecodeEmitter {
         return switch (opcode) {
             case LDC, ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE,
                     ASTORE, BIPUSH -> 2;
-            case LDC2_W, GETSTATIC, INVOKEVIRTUAL, INVOKESPECIAL, NEW, SIPUSH -> 3;
+            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, SIPUSH -> 3;
             case IINC -> 3;
             default -> instruction.label() != null || instruction.operands().length == 1 ? 3 : 1;
         };

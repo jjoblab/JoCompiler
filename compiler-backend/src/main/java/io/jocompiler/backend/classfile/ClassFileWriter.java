@@ -77,6 +77,17 @@ public final class ClassFileWriter {
         this.pool = sharedPool;
     }
 
+    /** One generated field. */
+    public record FieldInfo(int accessFlags, String name, String descriptor) {
+    }
+
+    private final List<FieldInfo> fieldsList = new ArrayList<>();
+
+    /** Adds a field to the class. */
+    public void addField(int accessFlags, String name, String descriptor) {
+        fieldsList.add(new FieldInfo(accessFlags, name, descriptor));
+    }
+
     /** Adds a method to the class. */
     public void addMethod(int accessFlags, String name, String descriptor,
                           byte[] code, int maxStack, int maxLocals, int[] lineNumberPairs) {
@@ -125,7 +136,13 @@ public final class ClassFileWriter {
         writeU2(body, thisClassIndex);
         writeU2(body, superClassIndex);
         writeU2(body, 0); // interface count
-        writeU2(body, 0); // field count
+        writeU2(body, fieldsList.size());
+        for (FieldInfo f : fieldsList) {
+            writeU2(body, f.accessFlags());
+            writeU2(body, pool.utf8(f.name()));
+            writeU2(body, pool.utf8(f.descriptor()));
+            writeU2(body, 0); // no field attributes
+        }
         writeU2(body, methods.size());
         for (MethodInfo m : methods) {
             writeMethodFull(body, m);

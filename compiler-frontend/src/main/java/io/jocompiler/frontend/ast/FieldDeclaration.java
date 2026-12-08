@@ -32,6 +32,10 @@ public final class FieldDeclaration extends AstNode {
         return variables;
     }
 
+    public boolean hasModifier(Modifier modifier) {
+        return modifiers.contains(modifier);
+    }
+
     public <R, P> R accept(AstVisitor<R, P> visitor, P param) {
         return visitor.visitFieldDeclaration(this, param);
     }

@@ -136,9 +136,14 @@ public final class Parser {
             return null;
         }
         String name = expectIdentifier("class name");
-        if (peek() == TokenType.EXTENDS || peek() == TokenType.IMPLEMENTS) {
+        String superName = null;
+        if (peek() == TokenType.EXTENDS) {
+            take();
+            superName = parseTypeReference().name();
+        }
+        if (peek() == TokenType.IMPLEMENTS) {
             error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "extends/implements are not supported in Milestone 1 (planned: M3)", current());
+                    "interfaces are not supported (planned: M3)", current());
             while (peek() != TokenType.LBRACE && peek() != TokenType.EOF) {
                 take();
             }
@@ -156,7 +161,7 @@ public final class Parser {
         if (name == null) {
             return null;
         }
-        return new ClassDeclaration(start, name, modifiers, fields, constructors, methods);
+        return new ClassDeclaration(start, name, modifiers, superName, fields, constructors, methods);
     }
 
     /**
@@ -900,10 +905,25 @@ public final class Parser {
                 take();
                 return new NullLiteral(token.position());
             case THIS:
-                error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                        "'this' expressions are not supported in Milestone 1 (planned: M3)", current());
                 take();
-                return new IdentifierExpression(token.position(), "this");
+                if (peek() == TokenType.LPAREN) {
+                    // this(...) constructor call
+                    List<Expression> arguments = parseArguments();
+                    return new MethodInvocationExpression(token.position(), null, "this", arguments);
+                }
+                return new io.jocompiler.frontend.ast.expr.ThisExpression(token.position());
+            case SUPER: {
+                take();
+                if (peek() == TokenType.LPAREN) {
+                    // super(...) constructor call
+                    List<Expression> arguments = parseArguments();
+                    return new MethodInvocationExpression(token.position(), null, "super", arguments);
+                }
+                error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        "field access through 'super' is not supported (use this)",
+                        current());
+                return new IdentifierExpression(token.position(), "super");
+            }
             case NEW: {
                 take();
                 String typeName = IdentifierOrKeywordAsName();

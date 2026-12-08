@@ -81,6 +81,8 @@ public interface AstVisitor<R, P> {
 
     R visitInstanceOfExpression(io.jocompiler.frontend.ast.expr.InstanceOfExpression node, P param);
 
+    R visitThisExpression(io.jocompiler.frontend.ast.expr.ThisExpression node, P param);
+
     // Statements
     R visitBlockStatement(BlockStatement node, P param);
 

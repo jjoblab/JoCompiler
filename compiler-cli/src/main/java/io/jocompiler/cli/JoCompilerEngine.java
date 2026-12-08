@@ -51,12 +51,15 @@ public final class JoCompilerEngine implements JavaCompiler {
         Map<String, byte[]> classes = new LinkedHashMap<>();
         List<Path> writtenFiles = new ArrayList<>();
         ClasspathManager classpath = new ClasspathManager();
+        io.jocompiler.classpath.InMemoryClasspathEntry inMemory =
+                new io.jocompiler.classpath.InMemoryClasspathEntry();
         try {
             try {
                 classpath.addEntry(new JdkClasspathEntry());
                 for (Path entry : request.classpathEntries()) {
                     classpath.addEntry(new io.jocompiler.classpath.DirectoryClasspathEntry(entry));
                 }
+                classpath.addEntry(inMemory);
             } catch (IOException e) {
                 reporter.report(Diagnostic.of(io.jocompiler.api.diagnostics.DiagnosticSeverity.ERROR,
                         io.jocompiler.api.diagnostics.DiagnosticCategory.CLASSPATH,
@@ -127,6 +130,8 @@ public final class JoCompilerEngine implements JavaCompiler {
                 if (bytes == null) {
                     continue;
                 }
+                // make this class available to the units compiled afterwards
+                inMemory.register(internalName, bytes);
 
                 // ---- output
                 try {

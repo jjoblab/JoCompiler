@@ -25,6 +25,10 @@ public final class ConstructorDeclaration extends AstNode {
         return modifiers;
     }
 
+    public boolean hasModifier(Modifier modifier) {
+        return modifiers.contains(modifier);
+    }
+
     public List<ParameterDeclaration> parameters() {
         return parameters;
     }
