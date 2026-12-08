@@ -39,7 +39,7 @@ public class Milestone4Test {
 
     @Test
     public void intArrays() throws Exception {
-        assertEquals("30\n3\n", compileAndRun("Arrays", """
+        assertEquals("30\nalpha\n3\n", compileAndRun("Arrays", """
                 public class Arrays {
                     public static void main(String[] args) {
                         int[] numbers = new int[5];

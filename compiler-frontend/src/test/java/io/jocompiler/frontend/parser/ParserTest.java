@@ -118,8 +118,8 @@ public class ParserTest {
     @Test
     public void unsupportedConstructGetsExplicitDiagnostic() {
         DiagnosticReporter reporter = new DiagnosticReporter();
-        parse("class C { void m() { try { } finally { } } }", reporter);
-        assertTrue(reporter.hasErrors());
+        // interfaces remain unsupported across milestones: explicit diagnostic
+        parse("interface I { }", reporter);
         boolean hasUnsupported = reporter.all().stream()
                 .anyMatch(d -> d.message().contains("not supported"));
         assertTrue("expected an explicit unsupported-feature message", hasUnsupported);

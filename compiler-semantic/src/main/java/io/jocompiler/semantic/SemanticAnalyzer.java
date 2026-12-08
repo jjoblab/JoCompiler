@@ -92,6 +92,17 @@ public final class SemanticAnalyzer {
                 + unit.type().name();
         this.symbols = new ClassSymbolTable(unit.type(), internalName, classpath);
         boolean ok = true;
+        // field initializers (instance and static): attribute them once in a
+        // neutral context so the generator has their types
+        isStaticMethod = false;
+        for (var field : unit.type().fields()) {
+            for (var v : field.variables()) {
+                if (v.initializer() != null) {
+                    Scope initScope = new Scope(null);
+                    ok &= analyzeExpression(v.initializer(), initScope, attribution);
+                }
+            }
+        }
         // constructors: analyse bodies; the first statement may be an
         // explicit this(...)/super(...) call, analysed as an expression
         for (var ctor : unit.type().constructors()) {

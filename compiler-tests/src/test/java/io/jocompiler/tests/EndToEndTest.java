@@ -165,8 +165,8 @@ public class EndToEndTest {
     public void unsupportedConstructIsExplicit() throws IOException {
         JavaCompiler compiler = JoCompiler.create();
         SourceManager sources = new SourceManager();
-        SourceSnapshot snapshot = sources.virtual("Try.java",
-                "public class Try { void m() { try { } finally { } } }");
+        SourceSnapshot snapshot = sources.virtual("Iface.java",
+                "public interface Iface { void m(); }");
         CompilationRequest request = CompilationRequest.builder()
                 .addSource(snapshot)
                 .outputDirectory(Files.createTempDirectory("jocompiler-test"))
@@ -174,7 +174,7 @@ public class EndToEndTest {
         CompilationResult result = compiler.compile(request);
         assertFalse(result.success());
         assertTrue(result.diagnostics().stream().anyMatch(d ->
-                d.message().contains("Milestone")));
+                d.message().contains("not supported")));
     }
 
     @Test
