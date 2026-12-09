@@ -251,14 +251,12 @@ public final class ClassSymbolTable {
 
         // widening between the boxed form and reference params via the
         // superclass chain is handled below (owner walk)
-        // generics erasure: an erased Object parameter accepts any single
-        // reference argument (Box.set(Object) for set(String))
+        // generics erasure: erased Object parameters accept any reference
+        // or primitive argument in those positions (pick(T,T,boolean) has
+        // the erased (Object,Object,Z) and accepts (String,String,Z))
         for (Member m : methods(name)) {
             String params = m.descriptor().substring(0, m.descriptor().indexOf(')') + 1);
-            if (params.equals("(Ljava/lang/Object;")
-                    && !parametersDescriptor.equals("(Ljava/lang/Object;)")
-                    && (isReferenceParameterList(parametersDescriptor)
-                        || isPrimitiveParameterList(parametersDescriptor))) {
+            if (erasureMatches(params, parametersDescriptor)) {
                 return m;
             }
         }
@@ -284,6 +282,48 @@ public final class ClassSymbolTable {
             depth++;
         }
         return null;
+    }
+
+    /** Erasure match: same arity, Object slots accept anything, others equal. */
+    private boolean erasureMatches(String methodParams, String callParams) {
+        if (methodParams.equals(callParams)) {
+            return false; // exact match handled earlier
+        }
+        java.util.List<String> declared = descriptorTokenList(methodParams);
+        java.util.List<String> actual = descriptorTokenList(callParams);
+        if (declared.size() != actual.size()) {
+            return false;
+        }
+        for (int i = 0; i < declared.size(); i++) {
+            String d = declared.get(i);
+            String a = actual.get(i);
+            if (d.equals("Ljava/lang/Object;")) {
+                continue; // erased slot: accepts anything
+            }
+            if (!d.equals(a)) {
+                return false;
+            }
+        }
+        return true;
+    }
+
+    /** Splits a parameter list into descriptor tokens. */
+    private java.util.List<String> descriptorTokenList(String descriptor) {
+        java.util.List<String> tokens = new java.util.ArrayList<>();
+        int i = 1;
+        while (i < descriptor.length() && descriptor.charAt(i) != ')') {
+            int start = i;
+            while (i < descriptor.length() && descriptor.charAt(i) == '[') {
+                i++;
+            }
+            if (i < descriptor.length() && descriptor.charAt(i) == 'L') {
+                i = descriptor.indexOf(';', i) + 1;
+            } else {
+                i++;
+            }
+            tokens.add(descriptor.substring(start, i));
+        }
+        return tokens;
     }
 
     /** True when the descriptor is a parenthesised reference parameter. */
@@ -343,6 +383,15 @@ public final class ClassSymbolTable {
             case "char" -> "C";
             case "String" -> "Ljava/lang/String;";
             case "Object" -> "Ljava/lang/Object;";
+            case "Integer" -> "Ljava/lang/Integer;";
+            case "Long" -> "Ljava/lang/Long;";
+            case "Double" -> "Ljava/lang/Double;";
+            case "Float" -> "Ljava/lang/Float;";
+            case "Boolean" -> "Ljava/lang/Boolean;";
+            case "Character" -> "Ljava/lang/Character;";
+            case "Byte" -> "Ljava/lang/Byte;";
+            case "Short" -> "Ljava/lang/Short;";
+            case "Number" -> "Ljava/lang/Number;";
             default -> "L" + typeName.replace('.', '/') + ";";
         };
         return "[".repeat(dims) + base;

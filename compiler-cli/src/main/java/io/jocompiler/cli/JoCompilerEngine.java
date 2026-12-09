@@ -158,15 +158,11 @@ public final class JoCompilerEngine implements JavaCompiler {
                     }
                     perType.put(declaringType, attribution);
                 }
-                if (anyFailed && anyResolutionFailure && perType.isEmpty()) {
-                    // nothing compiled and only resolution errors: retry the
-                    // whole snapshot now that other classes may register
-                    deferred.add(snapshot);
-                    continue;
-                }
                 if (anyFailed && anyResolutionFailure) {
-                    // some resolution failures, other types compiled: retry
-                    // the file once after the pass
+                    // resolution failures may refer to classes compiled
+                    // later in this batch: keep the snapshot for a retry,
+                    // but the types that DID resolve still generate now so
+                    // their bytes register for the next round
                     deferred.add(snapshot);
                 }
 

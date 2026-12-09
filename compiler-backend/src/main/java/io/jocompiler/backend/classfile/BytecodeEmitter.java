@@ -832,12 +832,8 @@ public final class BytecodeEmitter {
         instructions.add(new Instruction(0xb9,
                 new int[]{poolIndex, count}, null,
                 "invokeinterface " + owner + "." + name + " " + descriptor));
-        simulateInvokeNoReceiver(descriptor);
-        pop(); // receiver
-        String ret = descriptor.substring(descriptor.indexOf(')') + 1);
-        if (!ret.equals("V")) {
-            push(verificationTypeOf(ret), ret);
-        }
+        // receiver + args popped, then the return pushed (simulateInvoke)
+        simulateInvoke(descriptor);
     }
 
     /** Emits {@code arraylength}: pops the array, pushes the int. */

@@ -166,11 +166,29 @@ public final class Parser {
             return null;
         }
         String name = expectIdentifier("class name");
-        // type parameters of a generic class: skipped (erasure — T becomes Object)
+        // type parameters of a generic class: names captured for
+        // per-position return substitution; types erase to Object
+        java.util.List<String> typeParams = new ArrayList<>();
         if (peek() == TokenType.LT) {
             int depth = 0;
+            boolean expectName = true;
             while (peek() != TokenType.EOF) {
-                TokenType t = take().type();
+                Token tok = take();
+                TokenType t = tok.type();
+                if (t == TokenType.LT && depth == 0) {
+                    depth++;
+                    expectName = true;
+                    continue;
+                }
+                if (depth == 1 && expectName && t == TokenType.IDENTIFIER) {
+                    typeParams.add(tok.text() != null ? tok.text() : "?");
+                    expectName = false;
+                    continue;
+                }
+                if (t == TokenType.COMMA && depth == 1) {
+                    expectName = true;
+                    continue;
+                }
                 if (t == TokenType.LT) {
                     depth++;
                 } else if (t == TokenType.GT) {
@@ -213,7 +231,7 @@ public final class Parser {
             return null;
         }
         return new ClassDeclaration(start, name, modifiers, superName, fields,
-                constructors, methods, null, implementsList, false);
+                constructors, methods, null, implementsList, false, null, typeParams);
     }
 
     /**
@@ -360,6 +378,27 @@ public final class Parser {
                                   List<MethodDeclaration> methods) {
         SourcePosition start = current().position();
         List<Modifier> modifiers = parseModifiers();
+
+        // generic method type parameters: static <T> T pick(...)
+        // — skipped (erasure), same as class/interface type parameters
+        if (peek() == TokenType.LT) {
+            int depth = 0;
+            while (peek() != TokenType.EOF) {
+                TokenType t = take().type();
+                if (t == TokenType.LT) {
+                    depth++;
+                } else if (t == TokenType.GT) {
+                    depth--;
+                } else if (t == TokenType.SHR) {
+                    depth -= 2;
+                } else if (t == TokenType.USHR) {
+                    depth -= 3;
+                }
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
 
         // Type or constructor name
         if (peek() == TokenType.IDENTIFIER && peek(1) == TokenType.LPAREN
@@ -1474,16 +1513,20 @@ public final class Parser {
                 }
                 if (peek() == TokenType.LBRACKET) {
                     // new T[expr] / new T[] {init} / new T[expr][expr]...
+                    // / new T[n][] (trailing empty dims: null rows)
                     List<Expression> dimensions = new ArrayList<>();
                     boolean hasInitializer = false;
-                    int dims = 0;
+                    int trailingEmpty = 0;
                     while (peek() == TokenType.LBRACKET) {
                         take();
-                        dims++;
                         if (peek() == TokenType.RBRACKET) {
-                            // empty dimension: new T[] {...} or new T[][n]
+                            // empty dimension: new T[] {...} or new T[n][]
                             take();
-                            hasInitializer = true;
+                            if (dimensions.isEmpty() && trailingEmpty == 0) {
+                                hasInitializer = true; // new T[] {init}
+                            } else {
+                                trailingEmpty++;
+                            }
                             continue;
                         }
                         if (peek() == TokenType.LBRACE) {
@@ -1493,9 +1536,14 @@ public final class Parser {
                         expect(TokenType.RBRACKET);
                     }
                     TypeReference elementType = new TypeReference(token.position(), typeName, 0);
-                    if (hasInitializer && peek() == TokenType.LBRACE && dimensions.isEmpty()) {
+                    if (hasInitializer && peek() == TokenType.LBRACE && dimensions.isEmpty()
+                            && trailingEmpty == 0) {
                         // new T[] { ... }: array initializer of the element type
                         return parseArrayInitializer();
+                    }
+                    // pad explicit dims with nulls for the trailing empties
+                    for (int i = 0; i < trailingEmpty; i++) {
+                        dimensions.add(null);
                     }
                     return new io.jocompiler.frontend.ast.expr.NewArrayExpression(
                             token.position(), elementType, dimensions);

@@ -15,7 +15,8 @@ public final class NewArrayExpression extends Expression {
                               TypeReference elementType, List<Expression> dimensions) {
         super(position);
         this.elementType = elementType;
-        this.dimensions = List.copyOf(dimensions);
+        // trailing empty dims are stored as nulls (new T[n][])
+        this.dimensions = new java.util.ArrayList<>(dimensions);
     }
 
     /** Element type as written (primitives or class names). */

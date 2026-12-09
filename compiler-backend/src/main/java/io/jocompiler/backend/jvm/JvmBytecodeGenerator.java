@@ -67,6 +67,10 @@ public final class JvmBytecodeGenerator {
     }
 
     private final Stack<LoopContext> loops = new Stack<>();
+    /** Temporary attribution overrides (partial-dim array creation). */
+    private final java.util.Map<io.jocompiler.frontend.ast.Expression,
+            io.jocompiler.semantic.TypeDescriptor> attributionOverride = new java.util.HashMap<>();
+
     /** Unit under generation. */
     private CompilationUnit currentUnit;
     /** Declared type under generation. */
@@ -499,6 +503,18 @@ public final class JvmBytecodeGenerator {
         writer.addMethod(0x0001, "hashCode", "()I", hashCode.assemble(),
                 hashCode.maxStack(), hashCode.maxLocals(), new int[0],
                 hashCode.stackMapTable(), null);
+
+        // the record's own declared methods (norm, contains...)
+        for (var method : declaringType.methods()) {
+            if (method.body() == null) {
+                continue;
+            }
+            String descriptor = methodDescriptorOf(method);
+            MethodResult result = generateMethodBody(method, descriptor);
+            writer.addMethod(methodAccessFlags(method), method.name(), descriptor,
+                    result.code, result.maxStack, result.maxLocals, result.lineNumbers,
+                    result.stackMapTable, result.exceptionTableOrNull());
+        }
     }
 
     /** append() descriptor of StringBuilder for a field type. */
@@ -704,6 +720,11 @@ public final class JvmBytecodeGenerator {
         // locals: declare parameter slots, then walk the body
         Map<String, Integer> localSlots = new HashMap<>();
         int slot = isStatic ? 0 : 1;
+        if (!isStatic) {
+            // occupy slot 0 ('this') so nextFreeSlot never reuses it
+            localSlots.put("$this", 0);
+            slotDescriptors.put("$this", "L" + internalClassName + ";");
+        }
         for (var p : method.parameters()) {
             String d = sourceTypeToDescriptor(p.type().name(), p.type().arrayDimensions()).descriptor();
             localSlots.put(p.name(), slot);
@@ -761,11 +782,43 @@ public final class JvmBytecodeGenerator {
                     TypeDescriptor valueTypeDescriptor = typeOf(declarator.initializer());
                     String valueType = valueTypeDescriptor.descriptor();
                     emitConversionTo(emitter, valueTypeDescriptor, typeDescriptor);
-                    // boxing: Integer num = 41 -> Integer.valueOf(41)
+                    // erased generic return stored into a typed slot:
+                    // insert the checked cast (unchecked conversion)
+                    if (valueTypeDescriptor.descriptor().equals("Ljava/lang/Object;")
+                            && (typeDescriptor.startsWith("L") || typeDescriptor.startsWith("["))
+                            && !typeDescriptor.equals("Ljava/lang/Object;")) {
+                        String targetInternal = typeDescriptor.startsWith("L")
+                                ? typeDescriptor.substring(1, typeDescriptor.length() - 1)
+                                : typeDescriptor;
+                        emitter.emitCheckCast(targetInternal);
+                    }
+                    // boxing: Integer num = 41 -> Integer.valueOf(41);
+                    // Object o = 42 boxes the primitive to its wrapper
                     String boxedWrapper = boxingWrapperOf(valueType, typeDescriptor);
+                    if (boxedWrapper == null && valueType.length() == 1
+                            && !valueType.equals("V")
+                            && (typeDescriptor.startsWith("L") || typeDescriptor.startsWith("["))) {
+                        String w = wrapperOf(valueType);
+                        if (w != null) {
+                            emitter.emitInvokeStatic(w, "valueOf",
+                                    "(" + valueType + ")L" + w + ";");
+                        }
+                    }
                     if (boxedWrapper != null) {
                         emitter.emitInvokeStatic(boxedWrapper, "valueOf",
                                 "(" + valueType + ")L" + boxedWrapper + ";");
+                    } else if (valueType.equals("I")
+                            && (typeDescriptor.equals("Ljava/lang/Short;")
+                                || typeDescriptor.equals("Ljava/lang/Byte;"))) {
+                        // narrowing constant boxing: Short sh = 7, Byte by = 3
+                        emitter.emitConversion(
+                                typeDescriptor.equals("Ljava/lang/Short;") ? 0x93 : 0x91,
+                                typeDescriptor.equals("Ljava/lang/Short;") ? "S" : "B");
+                        String wrapper = typeDescriptor.equals("Ljava/lang/Short;")
+                                ? "java/lang/Short" : "java/lang/Byte";
+                        String prim = typeDescriptor.equals("Ljava/lang/Short;") ? "S" : "B";
+                        emitter.emitInvokeStatic(wrapper, "valueOf",
+                                "(" + prim + ")L" + wrapper + ";");
                     }
                     int slot = allocateSlot(localSlots, declarator.name(), typeDescriptor, emitter);
                     if (typeDescriptor.startsWith("L") && valueType.startsWith("L")
@@ -804,7 +857,17 @@ public final class JvmBytecodeGenerator {
             // pattern bindings die at the if's join: their slot must read
             // TOP in every join frame (the skip path never assigns it)
             int patternSlot = patternBindingSlotOf(iff.condition());
-            generateCondition(iff.condition(), elseLabel, emitter, localSlots);
+            // Boolean wrapper condition (if (bo)): unbox to boolean first
+            TypeDescriptor condType = attribution.get(iff.condition());
+            if (condType != null
+                    && "Ljava/lang/Boolean;".equals(condType.descriptor())) {
+                generateExpression(iff.condition(), emitter, localSlots);
+                emitter.emitInvokeVirtual("java/lang/Boolean", "booleanValue",
+                        "()Z");
+                emitBranchFalse(emitter, elseLabel);
+            } else {
+                generateCondition(iff.condition(), elseLabel, emitter, localSlots);
+            }
             generateStatement(iff.thenBranch(), emitter, localSlots);
             // If the then-branch ends in an unconditional jump (break/
             // continue/return), the goto end would be dead code — emit it
@@ -1396,14 +1459,24 @@ public final class JvmBytecodeGenerator {
             TypeDescriptor resolvedEarly = attribution.get(
                     "callDescriptor:" + System.identityHashCode(call));
             String earlyDescriptor = resolvedEarly != null ? resolvedEarly.descriptor() : null;
-            int argIndex = 0;
-            for (Expression arg : call.arguments()) {
-                generateExpression(arg, emitter, localSlots);
-                if (earlyDescriptor != null) {
-                    emitBoxingIfNeeded(emitter, arg, earlyDescriptor, argIndex);
+            // static calls through a CLASS qualifier (Color.valueOf(x)) push
+            // no receiver: arguments are generated in the qualifier block,
+            // not here (generating them twice duplicated the arguments)
+            boolean classQualifierEarly = call.receiver() instanceof IdentifierExpression idqe
+                    && !localSlots.containsKey(idqe.name());
+            boolean staticResolvedEarly = attribution.get(
+                    "staticMethod:" + System.identityHashCode(call)) != null;
+            if (!(classQualifierEarly && staticResolvedEarly)) {
+                int argIndex = 0;
+                for (Expression arg : call.arguments()) {
+                    generateExpression(arg, emitter, localSlots);
+                    if (earlyDescriptor != null) {
+                        emitBoxingIfNeeded(emitter, arg, earlyDescriptor, argIndex);
+                        emitWideningIfNeeded(emitter, arg, earlyDescriptor, argIndex);
+                    }
+                    emitter.raiseStack(stackBase + 1);
+                    argIndex++;
                 }
-                emitter.raiseStack(stackBase + 1);
-                argIndex++;
             }
             String owner = resolveOwner(call.receiver());
             // prefer the resolved method descriptor from the attribution:
@@ -1423,6 +1496,7 @@ public final class JvmBytecodeGenerator {
                 for (Expression arg : call.arguments()) {
                     generateExpression(arg, emitter, localSlots);
                     emitBoxingIfNeeded(emitter, arg, callDescriptor, qualifierArgIndex);
+                    emitWideningIfNeeded(emitter, arg, callDescriptor, qualifierArgIndex);
                     qualifierArgIndex++;
                 }
                 emitter.emitInvokeStatic(owner, call.name(), callDescriptor);
@@ -1616,10 +1690,79 @@ public final class JvmBytecodeGenerator {
     }
 
     /** foreach over arrays: index local, length bound, element store, body. */
+    /** Allocates an array of {@code elementDescriptor} (top count pushed). */
+    private void emitAllocateArrayOf(String elementDescriptor, BytecodeEmitter emitter) {
+        if (elementDescriptor.startsWith("L") || elementDescriptor.startsWith("[")) {
+            String internal = elementDescriptor.startsWith("L")
+                    ? elementDescriptor.substring(1, elementDescriptor.length() - 1)
+                    : elementDescriptor;
+            emitter.emitANewArray(internal);
+        } else {
+            emitter.emitNewArray(elementDescriptor);
+        }
+    }
+
     /** Lowers {@code new T[d0][d1]...}: recursive nested allocation. */
     private void generateNewArray(io.jocompiler.frontend.ast.expr.NewArrayExpression na,
                                    BytecodeEmitter emitter, Map<String, Integer> localSlots) {
         String arrayDescriptor = typeOf(na).descriptor();
+        boolean hasEmpty = na.dimensions().stream().anyMatch(java.util.Objects::isNull);
+        if (hasEmpty) {
+            // new T[n][][]: allocate ONLY the leading explicit dims; the
+            // trailing empty levels stay null (JLS jagged creation)
+            int explicitCount = 0;
+            for (io.jocompiler.frontend.ast.Expression d : na.dimensions()) {
+                if (d == null) {
+                    break;
+                }
+                explicitCount++;
+            }
+            if (explicitCount == 0) {
+                internalError("new T[]{} needs an initializer", na.position());
+                return;
+            }
+            // element descriptor of the explicit part: the array's overall
+            // type with one '[' removed per trailing empty level
+            int trailing = na.dimensions().size() - explicitCount;
+            String elementDescriptor = arrayDescriptor;
+            for (int i = 0; i < trailing; i++) {
+                elementDescriptor = elementDescriptor.substring(1);
+            }
+            // emit: dim0, anewarray<row-element>, [dim1, anewarray<...>...]
+            java.util.List<io.jocompiler.frontend.ast.Expression> dims =
+                    na.dimensions().subList(0, explicitCount);
+            String currentRow = arrayDescriptor;
+            generateExpression(dims.get(0), emitter, localSlots);
+            String firstElement = currentRow.substring(1);
+            emitAllocateArrayOf(firstElement, emitter);
+            for (int lv = 1; lv < explicitCount; lv++) {
+                // rows: loop filling like the multi-dim path
+                int arraySlot = emitter.freshTempSlot();
+                emitter.emitStoreLocal(arraySlot, currentRow);
+                int indexSlot = emitter.freshTempSlot();
+                emitter.emitIntConstant(0);
+                emitter.emitStoreLocal(indexSlot, "I");
+                BytecodeEmitter.Label loopStart = emitter.newLabel();
+                BytecodeEmitter.Label loopEnd = emitter.newLabel();
+                emitter.bindStatement(loopStart);
+                emitter.emitLoadLocal(indexSlot, "I");
+                emitter.emitLoadLocal(arraySlot, currentRow);
+                emitter.emitArrayLength();
+                emitter.emitBranch(0xa2, loopEnd, 2, "i >= rows");
+                emitter.emitLoadLocal(arraySlot, currentRow);
+                emitter.emitLoadLocal(indexSlot, "I");
+                currentRow = currentRow.substring(1);
+                String innerElement = currentRow.substring(1);
+                generateExpression(dims.get(lv), emitter, localSlots);
+                emitAllocateArrayOf(innerElement, emitter);
+                emitter.emitArrayStore(currentRow);
+                emitter.emitIinc(indexSlot, 1);
+                emitter.emitGoto(loopStart, "loop");
+                emitter.bindStatement(loopEnd);
+                emitter.emitLoadLocal(arraySlot, currentRow);
+            }
+            return;
+        }
         if (na.dimensions().size() == 1) {
             generateExpression(na.dimensions().get(0), emitter, localSlots);
             String element = arrayDescriptor.substring(1);
@@ -1726,14 +1869,73 @@ public final class JvmBytecodeGenerator {
             } else {
                 generateExpression(elementExpr, emitter, localSlots);
                 emitConversionTo(emitter, typeOf(elementExpr), element);
+                // boxing: primitive element into a reference array
+                // (Integer[] arr = {10, 20})
+                if (element.startsWith("L") || element.startsWith("[")) {
+                    if (Boolean.getBoolean("jo.debug.box")) {
+                        System.err.println("initbox elem=" + element
+                                + " arg=" + typeOf(elementExpr).descriptor());
+                    }
+                    emitBoxingIfNeeded(emitter, elementExpr,
+                            "(" + element + ")V", 0);
+                }
             }
             emitter.emitArrayStore(element);
         }
     }
 
+    /** Lowers {@code for (T x : collection)} via the iterator protocol. */
+    private void generateIterableForEach(io.jocompiler.frontend.ast.stmt.ForEachStatement fs,
+                                           BytecodeEmitter emitter,
+                                           Map<String, Integer> localSlots) {
+        String collectionDescriptor = typeOf(fs.iterable()).descriptor();
+        String varDescriptor = attribution.get(
+                "iterableVar:" + System.identityHashCode(fs)).descriptor();
+        String elementDescriptor = attribution.get(
+                "iterableElement:" + System.identityHashCode(fs)) != null
+                ? attribution.get("iterableElement:" + System.identityHashCode(fs)).descriptor()
+                : "Ljava/lang/Object;";
+        // coll.iterator()
+        generateExpression(fs.iterable(), emitter, localSlots);
+        emitter.emitInvokeInterface("java/util/Collection", "iterator",
+                "()Ljava/util/Iterator;");
+        int iteratorSlot = emitter.freshTempSlot();
+        emitter.emitStoreLocal(iteratorSlot, "Ljava/util/Iterator;");
+        // the loop variable slot
+        int varSlot = allocateSlot(localSlots, fs.variableName(), varDescriptor, emitter);
+        // pre-init the variable (frames see a defined value)
+        emitter.emitAconstNull();
+        emitter.emitStoreLocal(varSlot, varDescriptor);
+        BytecodeEmitter.Label start = emitter.newLabel();
+        BytecodeEmitter.Label end = emitter.newLabel();
+        emitter.bindStatement(start);
+        emitter.emitLoadLocal(iteratorSlot, "Ljava/util/Iterator;");
+        emitter.emitInvokeInterface("java/util/Iterator", "hasNext", "()Z");
+        emitter.emitBranch(0x99 /* ifeq */, end, 1, "no next");
+        emitter.emitLoadLocal(iteratorSlot, "Ljava/util/Iterator;");
+        emitter.emitInvokeInterface("java/util/Iterator", "next",
+                "()Ljava/lang/Object;");
+        // cast to the element type
+        if (elementDescriptor.startsWith("L") && !elementDescriptor.equals("Ljava/lang/Object;")) {
+            String internal = elementDescriptor.substring(1, elementDescriptor.length() - 1);
+            emitter.emitCheckCast(internal);
+        } else if (elementDescriptor.startsWith("[")) {
+            emitter.emitCheckCast(elementDescriptor.substring(1));
+        }
+        emitter.emitStoreLocal(varSlot, varDescriptor);
+        generateStatement(fs.body(), emitter, localSlots);
+        emitter.emitGoto(start, "loop");
+        emitter.bindStatement(end);
+    }
+
     private void generateForEach(io.jocompiler.frontend.ast.stmt.ForEachStatement fs,
                                   BytecodeEmitter emitter, Map<String, Integer> localSlots) {
         emitter.markLine(fs.position().line());
+        // java.util.Collection iteration: the iterator() protocol
+        if (attribution.get("iterableForeach:" + System.identityHashCode(fs)) != null) {
+            generateIterableForEach(fs, emitter, localSlots);
+            return;
+        }
         String arrayDescriptor = typeOf(fs.iterable()).descriptor();
         String elementDescriptor = arrayDescriptor.substring(1);
         String idxKey = "$idx" + System.identityHashCode(fs);
@@ -1835,11 +2037,18 @@ public final class JvmBytecodeGenerator {
             return;
         }
         String paramDescriptor = descriptors.get(argumentIndex);
-        if (!paramDescriptor.equals("Ljava/lang/Object;")) {
-            return;
+        if (paramDescriptor.length() == 1) {
+            return; // primitive parameter: no boxing
         }
         String wrapper = wrapperOf(argDescriptor);
         if (wrapper == null) {
+            return;
+        }
+        // the parameter must be the wrapper itself or one of its
+        // supertypes (Object, Number): verify through the wrapper's name
+        if (!paramDescriptor.equals("L" + wrapper + ";")
+                && !paramDescriptor.equals("Ljava/lang/Object;")
+                && !paramDescriptor.equals("Ljava/lang/Number;")) {
             return;
         }
         // valueOf(primitive) returns the wrapper type (Integer, Long, ...)
@@ -2740,6 +2949,44 @@ public final class JvmBytecodeGenerator {
     }
 
 
+    /** Widens a primitive argument to a wider primitive parameter. */
+    private void emitWideningIfNeeded(BytecodeEmitter emitter, Expression arg,
+                                      String targetDescriptor, int argumentIndex) {
+        String argDescriptor = typeOf(arg).descriptor();
+        if (argDescriptor.length() != 1 || argDescriptor.equals("V")
+                || !targetDescriptor.startsWith("(")) {
+            return;
+        }
+        String params = targetDescriptor.substring(1, targetDescriptor.indexOf(')'));
+        int idx = argumentIndex;
+        int pos = 0;
+        while (pos < params.length() && idx > 0) {
+            char c = params.charAt(pos);
+            if (c == 'L') {
+                pos = params.indexOf(';', pos) + 1;
+            } else if (c == '[') {
+                pos++;
+            } else {
+                pos++;
+            }
+            idx--;
+        }
+        if (pos >= params.length()) {
+            return;
+        }
+        String param = String.valueOf(params.charAt(pos));
+        if (param.equals("L") || param.equals("[")) {
+            return;
+        }
+        if (param.equals(argDescriptor)) {
+            return;
+        }
+        int opcode = conversionOpcode(argDescriptor, param);
+        if (opcode != -1) {
+            emitter.emitConversion(opcode, param);
+        }
+    }
+
     /** Boxes a primitive argument when the target parameter is a reference. */
 
     private void emitConversionTo(BytecodeEmitter emitter, TypeDescriptor from, String to) {
@@ -2768,10 +3015,26 @@ public final class JvmBytecodeGenerator {
                 default -> null;
             };
             if (valueMethod != null) {
+                String wrapperReturn = switch (wrapperInternal) {
+                    case "java/lang/Byte" -> "B";
+                    case "java/lang/Short" -> "S";
+                    case "java/lang/Integer" -> "I";
+                    case "java/lang/Long" -> "J";
+                    case "java/lang/Float" -> "F";
+                    case "java/lang/Double" -> "D";
+                    case "java/lang/Character" -> "C";
+                    case "java/lang/Boolean" -> "Z";
+                    default -> to;
+                };
                 emitter.emitInvokeVirtual(wrapperInternal, valueMethod,
-                        "()" + to);
-                // widen after unboxing if needed (Integer -> long)
-                emitConversionTo(emitter, TypeDescriptor.ofPrimitiveDescriptor(to), to);
+                        "()" + wrapperReturn);
+                if (!wrapperReturn.equals(to)) {
+                    // widen after unboxing (Byte -> int arithmetic)
+                    int opcode = conversionOpcode(wrapperReturn, to);
+                    if (opcode != -1) {
+                        emitter.emitConversion(opcode, to);
+                    }
+                }
                 return;
             }
         }
@@ -2859,6 +3122,14 @@ public final class JvmBytecodeGenerator {
             case "Object" -> TypeDescriptor.OBJECT;
             case "StringBuilder" -> TypeDescriptor.ofClass("java/lang/StringBuilder");
             case "Integer" -> TypeDescriptor.ofClass("java/lang/Integer");
+            case "Long" -> TypeDescriptor.ofClass("java/lang/Long");
+            case "Double" -> TypeDescriptor.ofClass("java/lang/Double");
+            case "Float" -> TypeDescriptor.ofClass("java/lang/Float");
+            case "Boolean" -> TypeDescriptor.ofClass("java/lang/Boolean");
+            case "Character" -> TypeDescriptor.ofClass("java/lang/Character");
+            case "Byte" -> TypeDescriptor.ofClass("java/lang/Byte");
+            case "Short" -> TypeDescriptor.ofClass("java/lang/Short");
+            case "Number" -> TypeDescriptor.ofClass("java/lang/Number");
             default -> TypeDescriptor.ofClass(name.replace('.', '/'));
         };
         TypeDescriptor result = base;

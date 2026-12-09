@@ -26,6 +26,8 @@ public final class ClassDeclaration extends AstNode {
     private final boolean isInterfaceDecl;
     /** Record components; null for non-records. */
     private final List<RecordComponent> recordComponents;
+    /** Generic type parameter names (K, V...) in declaration order. */
+    private final java.util.List<String> typeParameters;
 
     public ClassDeclaration(SourcePosition position, String name,
                             List<Modifier> modifiers,
@@ -69,6 +71,22 @@ public final class ClassDeclaration extends AstNode {
                             List<String> interfaceNames,
                             boolean isInterfaceDecl,
                             List<RecordComponent> recordComponents) {
+        this(position, name, modifiers, superName, fields, constructors, methods,
+                enumConstants, interfaceNames, isInterfaceDecl, recordComponents,
+                java.util.List.of());
+    }
+
+    /** Widest form: generic type parameters included. */
+    public ClassDeclaration(SourcePosition position, String name,
+                            List<Modifier> modifiers, String superName,
+                            List<FieldDeclaration> fields,
+                            List<ConstructorDeclaration> constructors,
+                            List<MethodDeclaration> methods,
+                            List<String> enumConstants,
+                            List<String> interfaceNames,
+                            boolean isInterfaceDecl,
+                            List<RecordComponent> recordComponents,
+                            java.util.List<String> typeParameters) {
         super(position);
         this.name = name;
         this.superName = superName;
@@ -81,6 +99,8 @@ public final class ClassDeclaration extends AstNode {
         this.isInterfaceDecl = isInterfaceDecl;
         this.recordComponents = recordComponents == null ? null
                 : List.copyOf(recordComponents);
+        this.typeParameters = typeParameters == null
+                ? java.util.List.of() : List.copyOf(typeParameters);
     }
 
     public ClassDeclaration(SourcePosition position, String name,
@@ -99,6 +119,7 @@ public final class ClassDeclaration extends AstNode {
         this.interfaceNames = List.of();
         this.isInterfaceDecl = false;
         this.recordComponents = null;
+        this.typeParameters = java.util.List.of();
     }
 
     public String name() {
@@ -126,6 +147,10 @@ public final class ClassDeclaration extends AstNode {
     }
 
     /** Record components: name/type pairs; null for non-records. */
+    public java.util.List<String> typeParameters() {
+        return typeParameters;
+    }
+
     public List<RecordComponent> recordComponents() {
         return recordComponents;
     }

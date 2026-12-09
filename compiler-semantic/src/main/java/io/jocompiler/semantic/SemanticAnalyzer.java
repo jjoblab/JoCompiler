@@ -182,9 +182,11 @@ public final class SemanticAnalyzer {
         if (stmt instanceof LocalVariableStatement local) {
             TypeDescriptor type = sourceTypeToDescriptor(local.type().name(),
                     local.type().arrayDimensions());
-            // M5 generics: remember the parameterized type argument for casts
+            // M5 generics: remember the parameterized type arguments for
+            // casts: ALL args per position (first arg also kept for the
+            // single-arg fast path used by the receiver substitution)
             if (local.type().isParameterized()
-                    && local.type().typeArguments().size() == 1) {
+                    && !local.type().typeArguments().isEmpty()) {
                 // substitution of erased Object returns is only sound for
                 // single-argument generics (List<String>, Box<T>)
                 String argName = local.type().typeArguments().get(0).name();
@@ -194,6 +196,19 @@ public final class SemanticAnalyzer {
                         local.type().typeArguments().get(0).arrayDimensions());
                 for (var declarator : local.variables()) {
                     declaredParameterizedTypes.put(declarator.name(), argType.descriptor());
+                    // all-args list for per-position substitution
+                    java.util.List<String> allArgs = new java.util.ArrayList<>();
+                    for (io.jocompiler.frontend.ast.TypeReference targ : local.type().typeArguments()) {
+                        if (Boolean.getBoolean("jo.debug.genpos")) {
+                            System.err.println("allargs var=" + declarator.name()
+                                    + " arg=" + targ.name());
+                        }
+                        String resolved = resolveClassName(targ.name());
+                        TypeDescriptor tType = sourceTypeToDescriptor(
+                                resolved != null ? resolved : targ.name(), targ.arrayDimensions());
+                        allArgs.add(tType.descriptor());
+                    }
+                    declaredParameterizedArgs.put(declarator.name(), allArgs);
                 }
             }
             boolean ok = true;
@@ -245,10 +260,18 @@ public final class SemanticAnalyzer {
         if (stmt instanceof IfStatement iff) {
             boolean ok = analyzeExpression(iff.condition(), scope, attribution);
             if (ok && !isBoolean(attribution.get(iff.condition()))) {
-                error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                        "if condition must be boolean, found " + attribution.get(iff.condition()),
-                        iff.condition().position());
-                ok = false;
+                // Boolean wrapper: unboxes at runtime (JLS 5.2)
+                String condDescriptor = attribution.get(iff.condition()).descriptor();
+                if ("Ljava/lang/Boolean;".equals(condDescriptor)) {
+                    attribution.put("unbox:" + System.identityHashCode(iff.condition()),
+                            TypeDescriptor.BOOLEAN);
+                } else {
+                    error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                            "if condition must be boolean, found "
+                                    + attribution.get(iff.condition()),
+                            iff.condition().position());
+                    ok = false;
+                }
             }
             ok &= analyzeStatement(iff.thenBranch(), new Scope(scope), attribution);
             if (iff.elseBranch() != null) {
@@ -1085,6 +1108,9 @@ public final class SemanticAnalyzer {
                                     Scope scope, Attribution attribution) {
         boolean ok = true;
         for (Expression dimension : na.dimensions()) {
+            if (dimension == null) {
+                continue; // trailing empty dimension (new T[n][])
+            }
             ok &= analyzeExpression(dimension, scope, attribution);
             TypeDescriptor sizeType = attribution.get(dimension);
             if (sizeType != null && !"I".equals(sizeType.descriptor())
@@ -1102,7 +1128,8 @@ public final class SemanticAnalyzer {
                     "array creation needs a size or an initializer", na.position());
             return false;
         }
-        // the expression type: one array level per dimension
+        // the expression type: one array level per dimension (nulls for
+        // trailing empty dims count too: new int[n][] is [[I)
         TypeDescriptor element = sourceTypeToDescriptor(na.elementType().name(), 0);
         TypeDescriptor result = TypeDescriptor.arrayOf(element);
         for (int i = 1; i < na.dimensions().size(); i++) {
@@ -1166,6 +1193,36 @@ public final class SemanticAnalyzer {
         return ok;
     }
 
+    /** True when the class (or an ancestor) implements java.util.Collection. */
+    private boolean implementsCollection(ClassMetadata meta) {
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        java.util.ArrayDeque<ClassMetadata> queue = new java.util.ArrayDeque<>();
+        queue.add(meta);
+        while (!queue.isEmpty()) {
+            ClassMetadata current = queue.poll();
+            if (current == null || !seen.add(current.internalName())) {
+                continue;
+            }
+            for (String iface : current.interfaces()) {
+                if ("java/util/Collection".equals(iface) || "java/util/List".equals(iface)
+                        || "java/util/ArrayList".equals(iface)) {
+                    return true;
+                }
+                ClassMetadata im = lookup(iface);
+                if (im != null) {
+                    queue.add(im);
+                }
+            }
+            if (current.superName() != null) {
+                ClassMetadata sup = lookup(current.superName());
+                if (sup != null) {
+                    queue.add(sup);
+                }
+            }
+        }
+        return false;
+    }
+
     /** for (T x : array): iteration over arrays (collections arrive in M5+). */
     private boolean analyzeForEach(io.jocompiler.frontend.ast.stmt.ForEachStatement fs,
                                    Scope scope, Attribution attribution) {
@@ -1174,11 +1231,44 @@ public final class SemanticAnalyzer {
         if (!ok) {
             return false;
         }
-        if (iterableType == null || !iterableType.descriptor().startsWith("[")) {
+        boolean isIterable = false;
+        if (iterableType != null && !iterableType.descriptor().startsWith("[")) {
+            // java.util.Collection/List/ArrayList: the iterator protocol
+            ClassMetadata meta = lookup(iterableType.internalClassName() != null
+                    ? iterableType.internalClassName() : "");
+            isIterable = meta != null && implementsCollection(meta);
+        }
+        if (iterableType == null
+                || (!iterableType.descriptor().startsWith("[") && !isIterable)) {
             error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                    "can only iterate over arrays in Milestone 4 (found " + iterableType + ")",
+                    "can only iterate over arrays or collections (found " + iterableType + ")",
                     fs.iterable().position());
             return false;
+        }
+        if (isIterable) {
+            // mark for the backend: iterator() protocol
+            attribution.put("iterableForeach:" + System.identityHashCode(fs),
+                    TypeDescriptor.BOOLEAN);
+            // element type: the receiver's declared type argument if known,
+            // else Object
+            String elem = declaredParameterizedTypes.get(
+                    fs.iterable() instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression iid
+                            ? iid.name() : null);
+            TypeDescriptor elementType = elem != null
+                    ? new TypeDescriptor(elem) : TypeDescriptor.OBJECT;
+            attribution.put("iterableElement:" + System.identityHashCode(fs), elementType);
+            TypeDescriptor varType = sourceTypeToDescriptor(fs.variableType().name(),
+                    fs.variableType().arrayDimensions());
+            attribution.put("iterableVar:" + System.identityHashCode(fs), varType);
+            // declare the loop variable so the body can use it
+            Scope bodyScope = new Scope(scope);
+            Scope.LocalVariable loopVar = new Scope.LocalVariable(fs.variableName(),
+                    varType, nextLocalSlot);
+            loopVar.markAssigned();
+            nextLocalSlot += loopVar.isTwoSlot() ? 2 : 1;
+            maxLocals = Math.max(maxLocals, nextLocalSlot);
+            bodyScope.declare(loopVar);
+            return analyzeStatement(fs.body(), bodyScope, attribution);
         }
         TypeDescriptor element = new TypeDescriptor(iterableType.descriptor().substring(1));
         TypeDescriptor variableType = sourceTypeToDescriptor(fs.variableType().name(),
@@ -1537,6 +1627,14 @@ public final class SemanticAnalyzer {
             if (("L" + wrapper + ";").equals(t)) {
                 return true; // exact wrapper
             }
+            // int constant in short/byte range to their wrapper
+            // (Short sh = 7, Byte by = 3): narrowing constant conversion
+            if (v.equals("I") && "Ljava/lang/Short;".equals(t)) {
+                return true;
+            }
+            if (v.equals("I") && "Ljava/lang/Byte;".equals(t)) {
+                return true;
+            }
             // boxing to a SUPERTYPE of the wrapper (Object, Number...):
             // walk the wrapper's hierarchy for the target class
             String targetInternal = t.startsWith("L")
@@ -1562,6 +1660,11 @@ public final class SemanticAnalyzer {
                 }
             }
             return false;
+        }
+        // erased generic returns: Object assigns to any reference type
+        // (unchecked conversion, javac allows with a warning)
+        if ("Ljava/lang/Object;".equals(v) && (t.startsWith("L") || t.startsWith("["))) {
+            return true;
         }
         // reference assignability: identical, or value's class is a subtype
         // of target's class — walks the classpath hierarchy including
@@ -1763,6 +1866,24 @@ public final class SemanticAnalyzer {
         // returns the erased Object, substitute the receiver's first type
         // argument (erasure semantics: the compiler inserts the cast)
         String typeArgument = parameterizedReceiverArgument(call, attribution);
+        // per-position substitution: when the method's return type is the
+        // class's Nth type parameter, use the receiver's Nth declared arg
+        int returnPosition = genericReturnPosition(call, attribution);
+        if (returnPosition >= 0 && returnDescriptor.equals("Ljava/lang/Object;")) {
+            java.util.List<String> allArgs = declaredParameterizedArgs.get(
+                    call.receiver() instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression rid
+                            ? rid.name() : null);
+            if (allArgs != null && returnPosition < allArgs.size()) {
+                String positionArg = allArgs.get(returnPosition);
+                attribution.put(call, new TypeDescriptor(positionArg));
+                attribution.put("castAfterCall:" + System.identityHashCode(call),
+                        TypeDescriptor.BOOLEAN);
+                callDescriptors.put(call, new TypeDescriptor(method.descriptor()));
+                attribution.put("callDescriptor:" + System.identityHashCode(call),
+                        new TypeDescriptor(method.descriptor()));
+                return true;
+            }
+        }
         if (typeArgument != null && returnDescriptor.equals("Ljava/lang/Object;")) {
             attribution.put(call, new TypeDescriptor(typeArgument));
             attribution.put("castAfterCall:" + System.identityHashCode(call),
@@ -1792,6 +1913,52 @@ public final class SemanticAnalyzer {
      * Returns the first type-argument descriptor of the receiver's declared
      * parameterized type, or null when not parameterized (M5 subset).
      */
+    /** Position of the method's return type in the declaring class's
+     *  type parameters, -1 when not a type parameter. Uses the batch's AST. */
+    private int genericReturnPosition(MethodInvocationExpression call, Attribution attribution) {
+        if (currentUnit == null) {
+            return -1;
+        }
+        // the declaring class is the RECEIVER's static type (p of type
+        // Pair -> look up Pair's declaration), not the receiver's name
+        TypeDescriptor receiverType = attribution.get(call.receiver());
+        if (Boolean.getBoolean("jo.debug.genpos")) {
+            System.err.println("genpos recv=" + receiverType + " name=" + call.name());
+        }
+        if (receiverType == null || receiverType.internalClassName() == null) {
+            return -1;
+        }
+        String internal = receiverType.internalClassName();
+        String className = internal.contains("/")
+                ? internal.substring(internal.lastIndexOf('/') + 1) : internal;
+        for (io.jocompiler.frontend.ast.ClassDeclaration type : currentUnit.types()) {
+            if (Boolean.getBoolean("jo.debug.genpos")) {
+                System.err.println("genpos scan type=" + type.name()
+                        + " tps=" + type.typeParameters());
+            }
+            if (!type.name().equals(className)
+                    || type.typeParameters() == null || type.typeParameters().isEmpty()) {
+                continue;
+            }
+            java.util.List<String> params = type.typeParameters();
+            for (io.jocompiler.frontend.ast.MethodDeclaration method : type.methods()) {
+                if (!method.name().equals(call.name())) {
+                    continue;
+                }
+                String returnTypeName = method.returnType().name();
+                int position = params.indexOf(returnTypeName);
+                if (position >= 0) {
+                    if (Boolean.getBoolean("jo.debug.genpos")) {
+                        System.err.println("genpos " + method.name()
+                                + " -> " + position + " params=" + params);
+                    }
+                    return position;
+                }
+            }
+        }
+        return -1;
+    }
+
     private String parameterizedReceiverArgument(MethodInvocationExpression call,
                                                  Attribution attribution) {
         if (!(call.receiver() instanceof IdentifierExpression id)) {
@@ -1835,6 +2002,8 @@ public final class SemanticAnalyzer {
 
     /** Map of local name -> first type-argument descriptor (M5 generics). */
     private final Map<String, String> declaredParameterizedTypes = new HashMap<>();
+    /** All declared type arguments per local, for per-position substitution. */
+    private final Map<String, java.util.List<String>> declaredParameterizedArgs = new HashMap<>();
 
     /**
      * Method resolution: exact descriptor, then the java.lang.Object fallback
