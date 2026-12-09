@@ -92,10 +92,19 @@ public final class SemanticAnalyzer {
     /** Unit under analysis: its imports take part in name resolution. */
     private CompilationUnit currentUnit;
 
+    /** Types of every unit in the compilation batch (cross-file generics). */
+    public static final java.util.List<io.jocompiler.frontend.ast.ClassDeclaration>
+            BATCH_TYPES = new java.util.ArrayList<>();
+
     public boolean analyze(CompilationUnit unit,
                            io.jocompiler.frontend.ast.ClassDeclaration declaringType,
                            Attribution attribution) {
         this.currentUnit = unit;
+        for (io.jocompiler.frontend.ast.ClassDeclaration type : unit.types()) {
+            if (!BATCH_TYPES.contains(type)) {
+                BATCH_TYPES.add(type);
+            }
+        }
         if (declaringType == null) {
             return false; // parse already failed
         }
@@ -781,6 +790,11 @@ public final class SemanticAnalyzer {
             }
             return analyzeMethodCall(call, scope, attribution);
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.NullLiteral) {
+            // null: the null type, treated as Object for assignments
+            attribution.put(expr, TypeDescriptor.OBJECT);
+            return true;
+        }
         error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
                 "expression " + expr.getClass().getSimpleName()
                         + " is not supported in Milestone 2",
@@ -978,6 +992,11 @@ public final class SemanticAnalyzer {
                 if (have.startsWith("L") || isBoxablePrimitive(have)) {
                     continue; // any reference or boxed primitive fits
                 }
+            }
+            // primitive widening: int argument into a double/long ctor
+            if (want.length() == 1 && have.length() == 1
+                    && rankOf(want) >= rankOf(have)) {
+                continue;
             }
             return false;
         }
@@ -1191,6 +1210,42 @@ public final class SemanticAnalyzer {
             ok &= analyzeStatement(ts.finallyBody(), new Scope(scope), attribution);
         }
         return ok;
+    }
+
+    /** True when valueInternal (or an ancestor) implements targetInternal. */
+    private boolean implementsInterface(String valueInternal, String targetInternal) {
+        // batch AST first: the class may not be compiled yet
+        for (io.jocompiler.frontend.ast.ClassDeclaration type : BATCH_TYPES) {
+            if (type.name().equals(valueInternal)
+                    && type.interfaceNames() != null
+                    && type.interfaceNames().stream()
+                            .anyMatch(i -> i.equals(targetInternal))) {
+                return true;
+            }
+        }
+        java.util.Set<String> seen = new java.util.HashSet<>();
+        java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+        queue.add(valueInternal);
+        while (!queue.isEmpty()) {
+            String current = queue.poll();
+            if (current == null || !seen.add(current)) {
+                continue;
+            }
+            ClassMetadata meta = lookup(current);
+            if (meta == null) {
+                continue;
+            }
+            for (String iface : meta.interfaces()) {
+                if (targetInternal.equals(iface)) {
+                    return true;
+                }
+                queue.add(iface);
+            }
+            if (meta.superName() != null) {
+                queue.add(meta.superName());
+            }
+        }
+        return false;
     }
 
     /** True when the class (or an ancestor) implements java.util.Collection. */
@@ -1666,6 +1721,18 @@ public final class SemanticAnalyzer {
         if ("Ljava/lang/Object;".equals(v) && (t.startsWith("L") || t.startsWith("["))) {
             return true;
         }
+        // any reference assigns to Object (upcast)
+        if ("Ljava/lang/Object;".equals(t) && (v.startsWith("L") || v.startsWith("["))) {
+            return true;
+        }
+        // a class implementing an interface assigns to the interface
+        if (t.startsWith("L") && v.startsWith("L") && !t.equals(v)) {
+            String targetInternal = t.substring(1, t.length() - 1);
+            String valueInternal = v.substring(1, v.length() - 1);
+            if (implementsInterface(valueInternal, targetInternal)) {
+                return true;
+            }
+        }
         // reference assignability: identical, or value's class is a subtype
         // of target's class — walks the classpath hierarchy including
         // implemented and inherited interfaces
@@ -1869,6 +1936,11 @@ public final class SemanticAnalyzer {
         // per-position substitution: when the method's return type is the
         // class's Nth type parameter, use the receiver's Nth declared arg
         int returnPosition = genericReturnPosition(call, attribution);
+        // classpath collections: well-known generic returns by receiver
+        // kind (Map.get -> V=arg1, List.get -> E=arg0)
+        if (returnPosition < 0 && returnDescriptor.equals("Ljava/lang/Object;")) {
+            returnPosition = classpathGenericReturnPosition(call, attribution);
+        }
         if (returnPosition >= 0 && returnDescriptor.equals("Ljava/lang/Object;")) {
             java.util.List<String> allArgs = declaredParameterizedArgs.get(
                     call.receiver() instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression rid
@@ -1881,15 +1953,16 @@ public final class SemanticAnalyzer {
                 callDescriptors.put(call, new TypeDescriptor(method.descriptor()));
                 attribution.put("callDescriptor:" + System.identityHashCode(call),
                         new TypeDescriptor(method.descriptor()));
-                return true;
             }
         }
-        if (typeArgument != null && returnDescriptor.equals("Ljava/lang/Object;")) {
-            attribution.put(call, new TypeDescriptor(typeArgument));
-            attribution.put("castAfterCall:" + System.identityHashCode(call),
-                    TypeDescriptor.BOOLEAN);
-        } else {
-            attribution.put(call, new TypeDescriptor(returnDescriptor));
+        if (attribution.get(call) == null) {
+            if (typeArgument != null && returnDescriptor.equals("Ljava/lang/Object;")) {
+                attribution.put(call, new TypeDescriptor(typeArgument));
+                attribution.put("castAfterCall:" + System.identityHashCode(call),
+                        TypeDescriptor.BOOLEAN);
+            } else {
+                attribution.put(call, new TypeDescriptor(returnDescriptor));
+            }
         }
         callDescriptors.put(call, new TypeDescriptor(method.descriptor()));
         attribution.put("callDescriptor:" + System.identityHashCode(call),
@@ -1931,11 +2004,9 @@ public final class SemanticAnalyzer {
         String internal = receiverType.internalClassName();
         String className = internal.contains("/")
                 ? internal.substring(internal.lastIndexOf('/') + 1) : internal;
-        for (io.jocompiler.frontend.ast.ClassDeclaration type : currentUnit.types()) {
-            if (Boolean.getBoolean("jo.debug.genpos")) {
-                System.err.println("genpos scan type=" + type.name()
-                        + " tps=" + type.typeParameters());
-            }
+        java.util.List<io.jocompiler.frontend.ast.ClassDeclaration> scan;
+        scan = BATCH_TYPES.isEmpty() ? java.util.List.copyOf(currentUnit.types()) : BATCH_TYPES;
+        for (io.jocompiler.frontend.ast.ClassDeclaration type : scan) {
             if (!type.name().equals(className)
                     || type.typeParameters() == null || type.typeParameters().isEmpty()) {
                 continue;
@@ -1957,6 +2028,32 @@ public final class SemanticAnalyzer {
             }
         }
         return -1;
+    }
+
+    /** Position of a known JDK collection method's generic return in the
+     *  receiver's type argument list, -1 otherwise. */
+    private int classpathGenericReturnPosition(MethodInvocationExpression call,
+                                                Attribution attribution) {
+        TypeDescriptor receiverType = attribution.get(call.receiver());
+        if (receiverType == null || receiverType.internalClassName() == null) {
+            return -1;
+        }
+        String owner = receiverType.internalClassName();
+        boolean isMap = owner.equals("java/util/HashMap") || owner.equals("java/util/Map")
+                || owner.equals("java/util/TreeMap") || owner.equals("java/util/LinkedHashMap");
+        boolean isList = owner.equals("java/util/ArrayList") || owner.equals("java/util/List")
+                || owner.equals("java/util/LinkedList");
+        if (!isMap && !isList) {
+            return -1;
+        }
+        switch (call.name()) {
+            case "get", "remove", "put", "getOrDefault", "putIfAbsent" -> {
+                return isMap ? 1 : 0;
+            }
+            default -> {
+                return -1;
+            }
+        }
     }
 
     private String parameterizedReceiverArgument(MethodInvocationExpression call,
@@ -2035,6 +2132,35 @@ public final class SemanticAnalyzer {
             }
             current = lookup(superName);
             depth++;
+        }
+        // default methods: walk the interfaces of the receiver's class
+        // (and its supers) — a concrete method of the interface resolves
+        java.util.Set<String> visited = new java.util.HashSet<>();
+        java.util.ArrayDeque<ClassMetadata> queue = new java.util.ArrayDeque<>();
+        queue.add(owner);
+        while (!queue.isEmpty()) {
+            ClassMetadata cls = queue.poll();
+            if (cls == null || !visited.add(cls.internalName())) {
+                continue;
+            }
+            for (String ifaceName : cls.interfaces()) {
+                ClassMetadata iface = lookup(ifaceName);
+                if (iface == null) {
+                    continue;
+                }
+                // match by name + parameter list: any return type
+                ClassMetadata.Member method = iface.findMethodByParams(name, argsDescriptor);
+                if (method != null) {
+                    return method;
+                }
+                queue.add(iface);
+            }
+            if (cls.superName() != null) {
+                ClassMetadata sup = lookup(cls.superName());
+                if (sup != null) {
+                    queue.add(sup);
+                }
+            }
         }
         return null;
     }

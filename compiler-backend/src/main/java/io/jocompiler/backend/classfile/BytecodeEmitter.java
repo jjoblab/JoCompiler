@@ -21,6 +21,9 @@ public final class BytecodeEmitter {
     public static final class Label {
         int position = -1;
         boolean resolved;
+        /** Exception-handler label: its frame (exception on stack) wins
+         *  over a statement label sharing the same pc. */
+        boolean handler;
 
         void bind(int position) {
             if (resolved) {
@@ -254,6 +257,10 @@ public final class BytecodeEmitter {
             localTypes.addAll(tryLocals.locals());
             localTypeNames.addAll(tryLocals.localNames());
         }
+        label.handler = true;
+        if (Boolean.getBoolean("jo.debug.frames")) {
+            System.err.println("bindHandler @" + instructions.size() + " " + exceptionDescriptor);
+        }
         bind(label);
     }
 
@@ -348,6 +355,9 @@ public final class BytecodeEmitter {
 
     /** Binds a statement-level label: its runtime stack is always empty. */
     public void bindStatement(Label label) {
+        if (Boolean.getBoolean("jo.debug.frames")) {
+            System.err.println("bindStatement @" + instructions.size());
+        }
         // residue from preceding expression evaluation is simulation noise:
         // the JVM only reaches a statement with an empty operand stack
         stackTypes.clear();
@@ -919,6 +929,20 @@ public final class BytecodeEmitter {
     }
 
     /** Emits the right return opcode for the descriptor. */
+    /** Dead-code return: opcode only, no operand-stack simulation. */
+    public void emitDeadReturn(String descriptor) {
+        int opcode = descriptor.equals("V") ? RETURN
+                : switch (descriptor.charAt(0)) {
+            case 'I', 'Z', 'B', 'S', 'C' -> IRETURN;
+            case 'J' -> LRETURN;
+            case 'F' -> FRETURN;
+            case 'D' -> DRETURN;
+            default -> ARETURN;
+        };
+        instructions.add(new Instruction(opcode, new int[0], null,
+                "dead return (" + descriptor + ")"));
+    }
+
     public void emitReturn(String descriptor) {
         if (descriptor.equals("V")) {
             instructions.add(new Instruction(RETURN, new int[0], null, "return"));
@@ -1274,9 +1298,25 @@ public final class BytecodeEmitter {
         // bind at the same pc, prefer the frame with an EMPTY stack —
         // statement-level joins run empty at runtime; mid-expression
         // residuals are simulation noise
+        // handler pcs: the exception-on-stack frame must survive even
+        // when a statement label binds at the same pc
+        java.util.Set<Integer> handlerPcs = new java.util.HashSet<>();
+        for (Label label : frameOrder) {
+            if (label.handler) {
+                handlerPcs.add(labelOffset(label));
+            }
+        }
         java.util.Map<Integer, Entry> byOffset = new java.util.LinkedHashMap<>();
         for (Entry e : entries) {
             Entry existing = byOffset.get(e.offset());
+            boolean handlerPc = handlerPcs.contains(e.offset());
+            if (handlerPc) {
+                // keep the frame carrying the exception on the stack
+                if (existing == null || existing.frame().stack().isEmpty()) {
+                    byOffset.put(e.offset(), e);
+                }
+                continue;
+            }
             if (existing == null
                     || (existing.frame().stack().size() > 0 && e.frame().stack().isEmpty())) {
                 byOffset.put(e.offset(), e);

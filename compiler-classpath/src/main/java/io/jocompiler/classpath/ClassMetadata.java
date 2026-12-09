@@ -93,6 +93,16 @@ public final class ClassMetadata {
         return null;
     }
 
+    /** Finds a method by name and parameter list (any return type). */
+    public Member findMethodByParams(String name, String paramsPrefix) {
+        for (Member m : methods) {
+            if (m.name().equals(name) && m.descriptor().startsWith(paramsPrefix)) {
+                return m;
+            }
+        }
+        return null;
+    }
+
     /** Finds a field by name. */
     public Member findField(String name) {
         for (Member f : fields) {

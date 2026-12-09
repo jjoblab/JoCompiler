@@ -266,6 +266,20 @@ public final class Parser {
         List<FieldDeclaration> noFields = new ArrayList<>();
         List<ConstructorDeclaration> noCtors = new ArrayList<>();
         while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+            if (peek() == TokenType.DEFAULT) {
+                // default method: parsed as a method with a body
+                take();
+                SourcePosition mstart = current().position();
+                List<Modifier> mmods = new ArrayList<>(modifiers);
+                mmods.add(Modifier.PUBLIC);
+                TypeReference returnType = parseTypeReference();
+                String mname = expectIdentifier("default method name");
+                List<ParameterDeclaration> mparams = parseParameterList();
+                BlockStatement mbody = (BlockStatement) parseMethodBody(false);
+                methods.add(new MethodDeclaration(mstart, mname, mmods, returnType,
+                        mparams, mbody));
+                continue;
+            }
             parseClassMember(name, noFields, new ArrayList<>(), methods);
         }
         expect(TokenType.RBRACE);
@@ -343,10 +357,42 @@ public final class Parser {
     private ClassDeclaration parseEnumDeclaration(SourcePosition start, List<Modifier> modifiers) {
         expect(TokenType.ENUM);
         String name = expectIdentifier("enum name");
+        // optional constructor argument declarations: enum Planet(name, mass)
+        // bare names (the types live in the constructor declaration)
+        List<ParameterDeclaration> ctorParams = new ArrayList<>();
+        if (peek() == TokenType.LPAREN) {
+            take();
+            while (peek() == TokenType.IDENTIFIER) {
+                SourcePosition ppos = current().position();
+                String pname = take().text();
+                ctorParams.add(new ParameterDeclaration(ppos,
+                        new ArrayList<>(), new TypeReference(ppos, "Object", 0), pname));
+                if (peek() == TokenType.COMMA) {
+                    take();
+                }
+            }
+            expect(TokenType.RPAREN);
+        }
         expect(TokenType.LBRACE);
         List<String> constants = new ArrayList<>();
+        // per-constant constructor arguments, aligned by constant name
+        List<List<Expression>> constantArgs = new ArrayList<>();
         while (peek() == TokenType.IDENTIFIER) {
-            constants.add(take().text());
+            String constantName = take().text();
+            List<Expression> args = new ArrayList<>();
+            if (peek() == TokenType.LPAREN) {
+                take();
+                if (peek() != TokenType.RPAREN) {
+                    args.add(parseExpression());
+                    while (peek() == TokenType.COMMA) {
+                        take();
+                        args.add(parseExpression());
+                    }
+                }
+                expect(TokenType.RPAREN);
+            }
+            constants.add(constantName);
+            constantArgs.add(args);
             if (peek() == TokenType.COMMA) {
                 take();
                 continue;
@@ -358,14 +404,17 @@ public final class Parser {
             take();
         }
         List<MethodDeclaration> methods = new ArrayList<>();
-        List<FieldDeclaration> noFields = new ArrayList<>();
-        List<ConstructorDeclaration> noCtors = new ArrayList<>();
+        List<FieldDeclaration> fields = new ArrayList<>();
+        List<ConstructorDeclaration> ctors = new ArrayList<>();
         while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
-            parseClassMember(name, noFields, new ArrayList<>(), methods);
+            parseClassMember(name, fields, ctors, methods);
         }
         expect(TokenType.RBRACE);
-        return new ClassDeclaration(start, name, modifiers, "java/lang/Enum",
-                noFields, noCtors, methods, constants);
+        ClassDeclaration decl = new ClassDeclaration(start, name, modifiers, "java/lang/Enum",
+                fields, ctors, methods, constants);
+        decl.setEnumConstructorParameters(ctorParams);
+        decl.setEnumConstantArguments(constantArgs);
+        return decl;
     }
 
     /**

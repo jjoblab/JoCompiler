@@ -27,6 +27,8 @@ public final class ClassSymbolTable {
     }
 
     private final String internalName;
+    /** The declaration itself (interface method resolution). */
+    private final ClassDeclaration declaration;
     private final String superInternalName;
     private final Map<String, Member> fields = new LinkedHashMap<>();
     private final Map<String, java.util.List<Member>> methods = new LinkedHashMap<>();
@@ -36,6 +38,7 @@ public final class ClassSymbolTable {
                            ClasspathManager classpath) {
         this.internalName = internalName;
         this.classpath = classpath;
+        this.declaration = declaration;
         String superName = declaration.superName();
         this.superInternalName = superName == null ? "java/lang/Object"
                 : resolveSuper(superName);
@@ -280,6 +283,34 @@ public final class ClassSymbolTable {
             }
             owner = metadata.superName();
             depth++;
+        }
+        // default methods: interfaces of the batch carry concrete
+        // methods; their erased signatures resolve here (batch AST)
+        if (declaration != null && declaration.interfaceNames() != null) {
+            for (String ifaceName : declaration.interfaceNames()) {
+                for (var type : io.jocompiler.semantic.SemanticAnalyzer.BATCH_TYPES) {
+                    if (!type.name().equals(ifaceName) || !type.isInterface()) {
+                        continue;
+                    }
+                    for (var m : type.methods()) {
+                        if (!m.name().equals(name)) {
+                            continue;
+                        }
+                        StringBuilder sb = new StringBuilder("(");
+                        for (var p : m.parameters()) {
+                            sb.append(descriptorOf(p.type().name(),
+                                    p.type().arrayDimensions()));
+                        }
+                        sb.append(")");
+                        sb.append(descriptorOf(m.returnType().name(),
+                                m.returnType().arrayDimensions()));
+                        if (sb.toString().startsWith(parametersDescriptor)) {
+                            return new Member(m.name(), sb.toString(), false, true,
+                                    false, true);
+                        }
+                    }
+                }
+            }
         }
         return null;
     }

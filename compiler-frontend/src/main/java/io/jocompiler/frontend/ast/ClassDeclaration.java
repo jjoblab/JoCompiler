@@ -29,6 +29,29 @@ public final class ClassDeclaration extends AstNode {
     /** Generic type parameter names (K, V...) in declaration order. */
     private final java.util.List<String> typeParameters;
 
+    /** Enum constructor parameters (null when the enum has none). */
+    private java.util.List<ParameterDeclaration> enumConstructorParameters;
+    /** Constructor arguments per enum constant (null when none). */
+    private java.util.List<java.util.List<Expression>> enumConstantArguments;
+
+    public void setEnumConstructorParameters(java.util.List<ParameterDeclaration> parameters) {
+        this.enumConstructorParameters = parameters;
+    }
+
+    public java.util.List<ParameterDeclaration> enumConstructorParameters() {
+        return enumConstructorParameters;
+    }
+
+    public void setEnumConstantArguments(
+            java.util.List<java.util.List<Expression>> args) {
+        this.enumConstantArguments = args;
+    }
+
+    public java.util.List<java.util.List<Expression>>
+            enumConstantArguments() {
+        return enumConstantArguments;
+    }
+
     public ClassDeclaration(SourcePosition position, String name,
                             List<Modifier> modifiers,
                             List<FieldDeclaration> fields,

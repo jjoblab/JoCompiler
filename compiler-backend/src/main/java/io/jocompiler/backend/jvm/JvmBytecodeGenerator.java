@@ -71,6 +71,9 @@ public final class JvmBytecodeGenerator {
     private final java.util.Map<io.jocompiler.frontend.ast.Expression,
             io.jocompiler.semantic.TypeDescriptor> attributionOverride = new java.util.HashMap<>();
 
+    /** True while emitting an interface default method body. */
+    private boolean generatingInterfaceMethod;
+
     /** Unit under generation. */
     private CompilationUnit currentUnit;
     /** Declared type under generation. */
@@ -254,17 +257,70 @@ public final class JvmBytecodeGenerator {
         }
         writer.addField(0x001A, "$VALUES", arrayDescriptor); // private static final
 
-        // synthetic <init>(String name, int ordinal) calling Enum's
+        // fields declared in the enum body (name, mass...)
+        for (var field : declaringType.fields()) {
+            for (var v : field.variables()) {
+                String fd = sourceTypeToDescriptor(field.type().name(),
+                        field.type().arrayDimensions()).descriptor();
+                writer.addField(0x0002, v.name(), fd);
+            }
+        }
+
+        // user constructor parameters (after the hidden name/ordinal)
+        // parameter TYPES come from the user constructor (the enum's
+        // bare (name, mass) list only carries names)
+        java.util.List<io.jocompiler.frontend.ast.ConstructorDeclaration> userCtorsAll =
+                declaringType.constructors();
+        io.jocompiler.frontend.ast.ConstructorDeclaration userCtorForParams =
+                userCtorsAll.isEmpty() ? null : userCtorsAll.get(0);
+        java.util.List<io.jocompiler.frontend.ast.ParameterDeclaration> userParams =
+                userCtorForParams != null ? userCtorForParams.parameters()
+                        : java.util.List.of();
+        java.util.List<io.jocompiler.frontend.ast.ConstructorDeclaration> userCtors =
+                declaringType.constructors();
+        io.jocompiler.frontend.ast.ConstructorDeclaration userCtor =
+                userCtors.isEmpty() ? null : userCtors.get(0);
+
+        StringBuilder ctorSig = new StringBuilder("(Ljava/lang/String;I");
+        java.util.List<String> userParamDescriptors = new java.util.ArrayList<>();
+        for (var p : userParams) {
+            String pd = sourceTypeToDescriptor(p.type().name(),
+                    p.type().arrayDimensions()).descriptor();
+            userParamDescriptors.add(pd);
+            ctorSig.append(pd);
+        }
+        ctorSig.append(")V");
+
+        // <init>(String name, int ordinal, ...user params): super Enum,
+        // then the user ctor body (this.name = name...) with the params
+        // shifted by the two hidden ones
         BytecodeEmitter ctorEmitter = new BytecodeEmitter(pool);
-        ctorEmitter.reserveLocals(java.util.List.of("Ljava/lang/String;", "I"), true);
+        java.util.List<String> reserve = new java.util.ArrayList<>();
+        reserve.add("Ljava/lang/String;");
+        reserve.add("I");
+        reserve.addAll(userParamDescriptors);
+        ctorEmitter.reserveLocals(reserve, true, selfDescriptor);
         ctorEmitter.emitLoadLocal(0, selfDescriptor);
         ctorEmitter.emitLoadLocal(1, "Ljava/lang/String;");
         ctorEmitter.emitLoadLocal(2, "I");
         ctorEmitter.emitInvokeSpecial("java/lang/Enum", "<init>",
                 "(Ljava/lang/String;I)V");
+        if (userCtor != null && userCtor.body() != null) {
+            // shift parameters: user param i lives at slot 3+i (after
+            // this, name, ordinal)
+            java.util.Map<String, Integer> slots = new java.util.HashMap<>();
+            int slot = 3;
+            for (var p : userParams) {
+                slots.put(p.name(), slot);
+                slot += userParamDescriptors.get(slot - 3).equals("J")
+                        || userParamDescriptors.get(slot - 3).equals("D") ? 2 : 1;
+            }
+            generateBlock(userCtor.body(), ctorEmitter, slots);
+        }
         ctorEmitter.emitReturn("V");
-        writer.addMethod(0x0002, "<init>", "(Ljava/lang/String;I)V",
-                ctorEmitter.assemble(), 4, 3, new int[0]);
+        writer.addMethod(0x0002, "<init>", ctorSig.toString(),
+                ctorEmitter.assemble(), ctorEmitter.maxStack(),
+                ctorEmitter.maxLocals(), new int[0]);
 
         // <clinit>: new Color("RED", i) for each constant; $VALUES array
         BytecodeEmitter clinit = new BytecodeEmitter(pool);
@@ -279,7 +335,14 @@ public final class JvmBytecodeGenerator {
             clinit.pushRaw(1);
             clinit.emitLdcString(constant);
             clinit.emitIntConstant(i);
-            clinit.emitInvokeSpecial(enumName, "<init>", "(Ljava/lang/String;I)V");
+            // constant constructor arguments from the declaration
+            if (declaringType.enumConstantArguments() != null
+                    && i < declaringType.enumConstantArguments().size()) {
+                for (Expression arg : declaringType.enumConstantArguments().get(i)) {
+                    generateExpression(arg, clinit, new java.util.HashMap<>());
+                }
+            }
+            clinit.emitInvokeSpecial(enumName, "<init>", ctorSig.toString());
             clinit.emitPutStatic(enumName, constant, selfDescriptor);
             clinit.emitLoadLocal(0, arrayDescriptor);
             clinit.emitIntConstant(i);
@@ -308,6 +371,19 @@ public final class JvmBytecodeGenerator {
         writer.addMethod(0x0009, "values", "()" + arrayDescriptor, values.assemble(),
                 values.maxStack(), values.maxLocals(), new int[0]);
 
+        // the enum's own declared methods (label()...)
+        for (var method : declaringType.methods()) {
+            if (method.body() == null) {
+                continue;
+            }
+            String descriptor = methodDescriptorOf(method);
+            MethodResult result = generateMethodBody(method, descriptor,
+                    selfDescriptor);
+            writer.addMethod(methodAccessFlags(method), method.name(), descriptor,
+                    result.code, result.maxStack, result.maxLocals,
+                    result.lineNumbers, result.stackMapTable, result.exceptionTableOrNull());
+        }
+
         // valueOf(String): Enum.valueOf(Color.class, name)
         BytecodeEmitter valueOf = new BytecodeEmitter(pool);
         valueOf.reserveLocals(java.util.List.of("Ljava/lang/String;"), false);
@@ -329,8 +405,20 @@ public final class JvmBytecodeGenerator {
                                    ClassFileWriter writer) {
         for (var method : declaringType.methods()) {
             String descriptor = methodDescriptorOf(method);
-            // 0x0001 public | 0x0400 abstract (class flags carry INTERFACE)
-            writer.addAbstractMethod(0x0001, method.name(), descriptor);
+            if (method.body() == null) {
+                // 0x0001 public | 0x0400 abstract (class flags carry INTERFACE)
+                writer.addAbstractMethod(0x0001, method.name(), descriptor);
+            } else {
+                // default method: concrete public code carried by the
+                // interface itself; implementors inherit it
+                generatingInterfaceMethod = true;
+                MethodResult result = generateMethodBody(method, descriptor,
+                        "L" + internalClassName + ";");
+                generatingInterfaceMethod = false;
+                writer.addMethod(0x0001, method.name(), descriptor,
+                        result.code, result.maxStack, result.maxLocals,
+                        result.lineNumbers, result.stackMapTable, null);
+            }
         }
     }
 
@@ -510,7 +598,8 @@ public final class JvmBytecodeGenerator {
                 continue;
             }
             String descriptor = methodDescriptorOf(method);
-            MethodResult result = generateMethodBody(method, descriptor);
+            MethodResult result = generateMethodBody(method, descriptor,
+                    "L" + internalClassName + ";");
             writer.addMethod(methodAccessFlags(method), method.name(), descriptor,
                     result.code, result.maxStack, result.maxLocals, result.lineNumbers,
                     result.stackMapTable, result.exceptionTableOrNull());
@@ -713,9 +802,15 @@ public final class JvmBytecodeGenerator {
 
     private MethodResult generateMethodBody(io.jocompiler.frontend.ast.MethodDeclaration method,
                                             String descriptor) {
+        return generateMethodBody(method, descriptor, "Ljava/lang/Object;");
+    }
+
+    private MethodResult generateMethodBody(io.jocompiler.frontend.ast.MethodDeclaration method,
+                                            String descriptor, String receiverDescriptor) {
         BytecodeEmitter emitter = new BytecodeEmitter(pool);
         boolean isStatic = method.hasModifier(Modifier.STATIC);
-        emitter.reserveLocals(parameterDescriptors(method), !isStatic);
+        emitter.reserveLocals(parameterDescriptors(method), !isStatic,
+                isStatic ? "Ljava/lang/Object;" : receiverDescriptor);
 
         // locals: declare parameter slots, then walk the body
         Map<String, Integer> localSlots = new HashMap<>();
@@ -739,7 +834,7 @@ public final class JvmBytecodeGenerator {
                 : method.body().statements().get(method.body().statements().size() - 1);
         boolean endsInJump = lastStatement instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement
                 || lastStatement instanceof io.jocompiler.frontend.ast.stmt.ThrowStatement;
-        if (!endsInJump) {
+        if (!endsInJump && statementCanCompleteNormally(method.body())) {
             emitter.emitReturn(returnType);
         }
 
@@ -1074,6 +1169,7 @@ public final class JvmBytecodeGenerator {
      */
     private boolean statementCanCompleteNormally(Statement stmt) {
         if (stmt instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement
+                || stmt instanceof io.jocompiler.frontend.ast.stmt.ThrowStatement
                 || stmt instanceof BreakStatement
                 || stmt instanceof ContinueStatement) {
             return false;
@@ -1089,6 +1185,17 @@ public final class JvmBytecodeGenerator {
             }
             return statementCanCompleteNormally(iff.thenBranch())
                     || statementCanCompleteNormally(iff.elseBranch());
+        }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.TryStatement ts) {
+            // completes normally only when the try AND every handler can
+            boolean can = statementCanCompleteNormally(ts.tryBody());
+            for (var clause : ts.catches()) {
+                can = can || statementCanCompleteNormally(clause.body());
+            }
+            if (ts.finallyBody() != null) {
+                can = can && statementCanCompleteNormally(ts.finallyBody());
+            }
+            return can;
         }
         return true;
     }
@@ -1366,6 +1473,10 @@ public final class JvmBytecodeGenerator {
             emitter.emitInstanceof(tested);
             return;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.NullLiteral) {
+            emitter.emitAconstNull();
+            return;
+        }
         if (expr instanceof io.jocompiler.frontend.ast.expr.ThisExpression) {
             emitter.emitLoadLocal(0, "L" + internalClassName + ";");
             return;
@@ -1388,6 +1499,8 @@ public final class JvmBytecodeGenerator {
                 generateExpression(arg, emitter, localSlots);
                 // boxing: a primitive argument to an Object parameter
                 emitBoxingIfNeeded(emitter, arg, ctorDescriptor, i);
+                // widening: int argument into a double/long parameter
+                emitWideningIfNeeded(emitter, arg, ctorDescriptor, i);
             }
             emitter.emitInvokeSpecial(className, "<init>", ctorDescriptor);
             return;
@@ -1454,7 +1567,13 @@ public final class JvmBytecodeGenerator {
                 }
                 String callDescriptor = attribution.get(
                         "callDescriptor:" + System.identityHashCode(call)).descriptor();
-                emitter.emitInvokeVirtual(internalClassName, call.name(), callDescriptor);
+                if (generatingInterfaceMethod) {
+                    // calling an interface method from a default body:
+                    // the receiver is the interface type
+                    emitter.emitInvokeInterface(internalClassName, call.name(), callDescriptor);
+                } else {
+                    emitter.emitInvokeVirtual(internalClassName, call.name(), callDescriptor);
+                }
                 return;
             }
             generateExpression(call.receiver(), emitter, localSlots);
@@ -1559,6 +1678,8 @@ public final class JvmBytecodeGenerator {
         BytecodeEmitter emitter;
         BytecodeEmitter.Label start;
         BytecodeEmitter.Label end;
+        /** -1 = label-based; -2 = use first handler pc; else literal pc. */
+        int endPc = -1;
         java.util.List<BytecodeEmitter.Label> handlers = new java.util.ArrayList<>();
         java.util.List<String> catchTypes = new java.util.ArrayList<>();
     }
@@ -1611,8 +1732,11 @@ public final class JvmBytecodeGenerator {
             emitter.invalidateLocal(s);
         }
         Frame tryExit = emitter.currentFrame();
+        boolean tryFallsThrough = statementCanCompleteNormally(ts.tryBody());
         emitter.bindStatement(end);
-        emitter.emitGoto(afterCatch, "try done");
+        if (tryFallsThrough) {
+            emitter.emitGoto(afterCatch, "try done");
+        }
 
         // handlers: one per catch clause. Handlers enter with the locals of
         // the try body start (any point of the range must be compatible).
@@ -1631,7 +1755,10 @@ public final class JvmBytecodeGenerator {
             emitter.declareLocal(slot, caught);
             emitter.emitStoreLocal(slot, caught);
             generateStatement(c.body(), emitter, catchSlots);
-            emitter.emitGoto(afterCatch, "catch done");
+            // a catch body that returns/throws needs no join goto
+            if (statementCanCompleteNormally(c.body())) {
+                emitter.emitGoto(afterCatch, "catch done");
+            }
             pending.handlers.add(handler);
             pending.catchTypes.add(caught);
         }
@@ -1653,15 +1780,25 @@ public final class JvmBytecodeGenerator {
             // we need the anyHandler in the pending structure too
             pending.handlers.add(anyHandler);
             pending.catchTypes.add(null); // catch-all
-            // the finally on the normal exit; the linear state resumes from
-            // the try-exit locals (try-body locals stay live with their
-            // types; handler locals must not leak forward)
-            emitter.adoptLocals(tryExit);
-            emitter.bindStatement(afterCatch);
-            generateStatement(ts.finallyBody(), emitter, localSlots);
+            // normal-exit finally AFTER every handler: control jumps over
+            // the handlers to it, so nothing falls linearly into a handler.
+            // When NO path can reach it (body and catches all return or
+            // throw), it is dead code that would fall into whatever
+            // follows — skip it entirely (javac does the same).
+            boolean reachable = tryFallsThrough || ts.catches().stream()
+                    .anyMatch(c -> statementCanCompleteNormally(c.body()));
+            if (reachable) {
+                emitter.adoptLocals(tryExit);
+                emitter.bindStatement(afterCatch);
+                generateStatement(ts.finallyBody(), emitter, localSlots);
+            }
         } else {
             emitter.adoptLocals(tryExit);
-            emitter.bindStatement(afterCatch);
+            // afterCatch needs a frame only when some path jumps to it
+            if (tryFallsThrough || ts.catches().stream()
+                    .anyMatch(c -> statementCanCompleteNormally(c.body()))) {
+                emitter.bindStatement(afterCatch);
+            }
             pendingTries.add(pending);
         }
     }
@@ -1683,9 +1820,20 @@ public final class JvmBytecodeGenerator {
         for (PendingTry pending : pendingTries) {
             BytecodeEmitter emitter = pending.emitter;
             int startPc = emitter.pcOf(pending.start);
-            int endPc = emitter.pcOf(pending.end);
+            int endPc;
+            if (pending.endPc == -2) {
+                // range ends at the first handler pc (body never fell
+                // through; no goto was emitted)
+                endPc = emitter.pcOf(pending.handlers.get(0));
+            } else {
+                endPc = emitter.pcOf(pending.end);
+            }
             for (int i = 0; i < pending.handlers.size(); i++) {
                 int handlerPc = emitter.pcOf(pending.handlers.get(i));
+                if (Boolean.getBoolean("jo.debug.frames")) {
+                    System.err.println("xtable " + startPc + " " + endPc + " " + handlerPc
+                            + " " + pending.catchTypes.get(i));
+                }
                 emitter.addExceptionEntry(startPc, endPc, handlerPc, pending.catchTypes.get(i));
             }
         }
@@ -2205,6 +2353,16 @@ public final class JvmBytecodeGenerator {
         String name = io.type().name();
         if (name.contains(".")) {
             return name.replace('.', '/');
+        }
+        // a class of this batch keeps its unqualified internal name
+        if (currentUnit != null) {
+            for (io.jocompiler.frontend.ast.ClassDeclaration type : currentUnit.types()) {
+                if (type.name().equals(name)) {
+                    return currentUnit.packageName().isEmpty()
+                            ? name
+                            : currentUnit.packageName().replace('.', '/') + "/" + name;
+                }
+            }
         }
         return "java/lang/" + name;
     }
