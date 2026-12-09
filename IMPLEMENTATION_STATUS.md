@@ -1,6 +1,6 @@
 # JoCompiler — Implementation Status
 
-Version 0.4.0-M4 (Milestones 1-4 delivered). Last updated: 2026-12-08.
+Version 0.8.0-M8 (Milestones 1-8 delivered). Last updated: 2026-12-09.
 
 ## Summary
 
@@ -110,6 +110,25 @@ public static void main(java.lang.String[]);
   unqualified static self-calls (`invokestatic`), method overloading by descriptor.
   Remaining failure: `arrayAsFieldAndParameter` — an array-typed field initializer lowers
   with an operand-stack underflow in the constructor path (under investigation).
+
+## Milestones 5-8 (second session)
+
+- **M5 (complete)**: generics — user generic classes with erasure (Box<T> with Object members),
+  ArrayList<String>/diamond usage, checkcast insertion for erased returns, Integer/Long/...
+  boxing via valueOf, per-parameter erasure compatibility for constructors and methods.
+  80 tests.
+- **M6 (partial)**: enums fully generated (extends java/lang/Enum with constants, <clinit>,
+  values(), valueOf, ACC_ENUM flag), switch over enums (if_acmpne comparison chains),
+  instanceof with pattern binding (pre-nulled binding slot for verifier compatibility),
+  two-pass compilation so file order never blocks dependency resolution. 87 tests.
+  Not done: switch expressions (->), records, sealed classes.
+- **M7 (complete, sandbox-honest)**: Android target — `--target android --min-api N` emits
+  ART-compatible class files (version 52 below min-api 26, else 55, verified by byte
+  inspection), `--android-jar` adds the SDK to the classpath, and the CLI chains d8 from
+  ANDROID_HOME/build-tools when present, printing the exact replacement command otherwise.
+  No emulator/device in this environment: on-device execution untested. 92 tests.
+- **M8 (complete)**: enriched CLI (multiple source files/directories, -cp classpath entries,
+  --verbose, per-option help), regression suite green across all milestones.
 
 ## Development log
 

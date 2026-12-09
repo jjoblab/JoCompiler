@@ -7,6 +7,8 @@ import io.jocompiler.api.JavaCompiler;
 import io.jocompiler.api.diagnostics.Diagnostic;
 import io.jocompiler.api.diagnostics.DiagnosticFormatter;
 
+import io.jocompiler.api.source.SourceManager;
+
 import java.nio.file.Path;
 import java.util.List;
 
@@ -26,7 +28,9 @@ public final class Main {
         }
         Path output = Path.of(".");
         int target = 17;
-        int firstSource = 0;
+        boolean verbose = false;
+        java.util.List<Path> sourcePaths = new java.util.ArrayList<>();
+        java.util.List<Path> classpathExtra = new java.util.ArrayList<>();
         boolean androidTarget = false;
         int minApi = 24;
         Path androidJar = null;
@@ -40,6 +44,18 @@ public final class Main {
                     }
                     output = Path.of(args[++i]);
                 }
+                case "-cp", "--classpath" -> {
+                    if (i + 1 >= args.length) {
+                        System.err.println("error: -cp requires a path list");
+                        System.exit(2);
+                    }
+                    for (String entry : args[++i].split(":")) {
+                        if (!entry.isBlank()) {
+                            classpathExtra.add(Path.of(entry));
+                        }
+                    }
+                }
+                case "-v", "--verbose" -> verbose = true;
                 case "--release" -> {
                     if (i + 1 >= args.length) {
                         System.err.println("error: --release requires 8, 11 or 17");
@@ -75,10 +91,18 @@ public final class Main {
                     System.exit(0);
                 }
                 default -> {
-                    firstSource = i;
-                    i = args.length; // stop option parsing
+                    sourcePaths.add(Path.of(args[i]));
                 }
             }
+        }
+        if (sourcePaths.isEmpty()) {
+            System.err.println("error: no source files or directories given");
+            System.exit(2);
+        }
+        if (verbose) {
+            System.out.println("joc: sources=" + sourcePaths + " output=" + output
+                    + " release=" + (androidTarget ? "android min-api " + minApi : target)
+                    + (classpathExtra.isEmpty() ? "" : " classpath=" + classpathExtra));
         }
 
         JavaCompiler compiler = JoCompiler.create();
@@ -95,9 +119,25 @@ public final class Main {
                 .debugInfo(true)
                 .build();
         CompilationRequest.Builder requestBuilder = CompilationRequest.builder()
-                .sourceDirectory(Path.of(args[firstSource]))
                 .outputDirectory(output)
                 .options(options);
+        // source roots: directories are walked; single files compile alone
+        for (Path sourcePath : sourcePaths) {
+            if (java.nio.file.Files.isDirectory(sourcePath)) {
+                requestBuilder.sourceDirectory(sourcePath);
+            } else if (sourcePath.toString().endsWith(".java")) {
+                try {
+                    SourceManager sources = new SourceManager();
+                    requestBuilder.addSource(sources.load(sourcePath));
+                } catch (java.io.IOException e) {
+                    System.err.println("error: cannot read " + sourcePath + ": " + e.getMessage());
+                    System.exit(2);
+                }
+            }
+        }
+        for (Path entry : classpathExtra) {
+            requestBuilder.addClasspath(entry);
+        }
         if (androidJar != null) {
             requestBuilder.addClasspath(androidJar);
         }

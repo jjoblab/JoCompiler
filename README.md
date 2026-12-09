@@ -99,3 +99,12 @@ and control flow arrive in M2; see the milestone plan in
 ## Licence
 
 Proprietary project (JoIDE). All rights reserved.
+
+
+## Quick start
+
+```
+joc -d out src/                              # JVM target
+joc -d out --target android --min-api 24 src/  # Android target + d8
+joc -d out -cp libs/other.jar A.java src/    # multiple roots + classpath
+```
