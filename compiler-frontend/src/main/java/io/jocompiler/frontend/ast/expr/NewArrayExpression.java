@@ -27,6 +27,11 @@ public final class NewArrayExpression extends Expression {
         return dimensions;
     }
 
+    /** Initializer elements when {@code new T[] {…}}; null otherwise. */
+    public io.jocompiler.frontend.ast.expr.ArrayInitializerExpression initializer() {
+        return null;
+    }
+
     public <R, P> R accept(AstVisitor<R, P> visitor, P param) {
         return visitor.visitNewArrayExpression(this, param);
     }

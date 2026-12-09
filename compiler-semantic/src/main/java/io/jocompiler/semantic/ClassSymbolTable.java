@@ -145,12 +145,112 @@ public final class ClassSymbolTable {
      * Resolves a method walking the superclass chain: own methods first,
      * then the classpath hierarchy.
      */
+    /** Resolves a simple source name to an internal class name. */
+    private String resolveToInternal(String simpleName) {
+        if (simpleName.contains("/")) {
+            return simpleName; // already internal
+        }
+        ClassMetadata direct = lookup(simpleName);
+        if (direct != null) {
+            return simpleName;
+        }
+        ClassMetadata lang = lookup("java/lang/" + simpleName);
+        if (lang != null) {
+            return "java/lang/" + simpleName;
+        }
+        // the default package: prefix with our own package
+        if (internalName.contains("/")) {
+            String pkg = internalName.substring(0, internalName.lastIndexOf('/') + 1);
+            ClassMetadata own = lookup(pkg + simpleName);
+            if (own != null) {
+                return pkg + simpleName;
+            }
+        }
+        return simpleName;
+    }
+
+    /** Distance (supertype hops) from {@code from} to {@code to}, -1 absent. */
+    private int referenceDistance(String from, String to, int hops) {
+        if (hops > 16) {
+            return -1;
+        }
+        if (from.equals(to)) {
+            return hops;
+        }
+        ClassMetadata meta = lookup(from);
+        if (meta == null) {
+            return -1;
+        }
+        String superName = meta.superName();
+        if (superName != null) {
+            int viaSuper = referenceDistance(superName, to, hops + 1);
+            if (viaSuper >= 0) {
+                return viaSuper;
+            }
+        }
+        for (String iface : meta.interfaces()) {
+            int viaIface = referenceDistance(iface, to, hops + 1);
+            if (viaIface >= 0) {
+                return viaIface;
+            }
+        }
+        return -1;
+    }
+
+    /** Wrapper reference descriptor of a single primitive parameter list. */
+    private String boxedDescriptorOf(String parametersDescriptor) {
+        String inner = parametersDescriptor.substring(1, parametersDescriptor.length() - 1);
+        String boxed = switch (inner) {
+            case "B" -> "Ljava/lang/Byte;";
+            case "S" -> "Ljava/lang/Short;";
+            case "I" -> "Ljava/lang/Integer;";
+            case "J" -> "Ljava/lang/Long;";
+            case "F" -> "Ljava/lang/Float;";
+            case "D" -> "Ljava/lang/Double;";
+            case "C" -> "Ljava/lang/Character;";
+            case "Z" -> "Ljava/lang/Boolean;";
+            default -> null;
+        };
+        return boxed == null ? null : "(" + boxed + ")";
+    }
+
     public Member resolveMethod(String name, String parametersDescriptor) {
         for (Member m : methods(name)) {
             if (m.descriptor().startsWith(parametersDescriptor)) {
                 return m;
             }
         }
+        // boxing: a primitive argument may target any reference parameter
+        // whose type the wrapper extends/implements (classify(Number) with
+        // an int, classify(Object) with an int)
+        String boxedArg = boxedDescriptorOf(parametersDescriptor);
+        if (boxedArg != null) {
+            String boxedInternal = boxedArg.substring(2, boxedArg.length() - 2);
+            Member best = null;
+            int bestDepth = Integer.MAX_VALUE;
+            for (Member m : methods(name)) {
+                String params = m.descriptor().substring(0, m.descriptor().indexOf(')') + 1);
+                // single reference parameter of a reference (not array) type
+                if (!params.startsWith("(L") || !params.endsWith(";)")) {
+                    continue;
+                }
+                String paramInternal = params.substring(2, params.length() - 2);
+                // the symbol table stores SIMPLE source names: resolve the
+                // param to an internal name through the classpath (or self)
+                String resolvedParam = resolveToInternal(paramInternal);
+                int depth = referenceDistance(boxedInternal, resolvedParam, 0);
+                if (depth >= 0 && depth < bestDepth) {
+                    best = m;
+                    bestDepth = depth;
+                }
+            }
+            if (best != null) {
+                return best;
+            }
+        }
+
+        // widening between the boxed form and reference params via the
+        // superclass chain is handled below (owner walk)
         // generics erasure: an erased Object parameter accepts any single
         // reference argument (Box.set(Object) for set(String))
         for (Member m : methods(name)) {

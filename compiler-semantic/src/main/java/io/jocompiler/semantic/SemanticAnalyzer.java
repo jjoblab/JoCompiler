@@ -199,7 +199,19 @@ public final class SemanticAnalyzer {
             boolean ok = true;
             for (var declarator : local.variables()) {
                 if (declarator.initializer() != null) {
-                    boolean initOk = analyzeExpression(declarator.initializer(), scope, attribution);
+                    boolean initOk;
+                    if (declarator.initializer()
+                            instanceof io.jocompiler.frontend.ast.expr.ArrayInitializerExpression ai) {
+                        // {…}: analyze against the declared type's element
+                        String declared = type.descriptor();
+                        initOk = analyzeArrayInitializer(ai,
+                                declared.startsWith("[") ? declared.substring(1) : null,
+                                scope, attribution);
+                        // the initializer IS the array of the declared type
+                        attribution.put(ai, TypeDescriptor.ofPrimitiveOrClass(declared));
+                    } else {
+                        initOk = analyzeExpression(declarator.initializer(), scope, attribution);
+                    }
                     TypeDescriptor initType = attribution.get(declarator.initializer());
                     if (initOk && !isAssignable(type, initType)) {
                         error(DiagnosticCode.SEM_TYPE_MISMATCH,
@@ -298,6 +310,9 @@ public final class SemanticAnalyzer {
         }
         if (stmt instanceof BlockStatement block) {
             return analyzeBlock(block, scope, attribution);
+        }
+        if (stmt instanceof io.jocompiler.frontend.ast.stmt.LabeledStatement lbl) {
+            return analyzeStatement(lbl.body(), scope, attribution);
         }
         if (stmt instanceof BreakStatement || stmt instanceof ContinueStatement) {
             return true;
@@ -484,6 +499,8 @@ public final class SemanticAnalyzer {
             ClassSymbolTable.Member staticField = symbols.resolveField(id.name());
             if (staticField != null && staticField.isStatic()) {
                 attribution.put(id, new TypeDescriptor(staticField.descriptor()));
+                attribution.put("staticField:" + System.identityHashCode(id),
+                        TypeDescriptor.BOOLEAN);
                 return true;
             }
             // 4) any class on the classpath under its simple name (enums
@@ -703,11 +720,25 @@ public final class SemanticAnalyzer {
             attribution.put(expr, TypeDescriptor.ofClass(symbols.internalName()));
             return true;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.SuperExpression) {
+            if (isStaticMethod) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "'super' cannot be used in a static context", expr.position());
+                return false;
+            }
+            // 'super' types as the SUPERclass: member lookups then resolve
+            // against the parent (super.describe())
+            attribution.put(expr, TypeDescriptor.ofClass(symbols.superInternalName()));
+            return true;
+        }
         if (expr instanceof io.jocompiler.frontend.ast.expr.NewObjectExpression news) {
             return analyzeNewObject(news, scope, attribution);
         }
         if (expr instanceof io.jocompiler.frontend.ast.expr.NewArrayExpression na) {
             return analyzeNewArray(na, scope, attribution);
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.ArrayInitializerExpression ai) {
+            return analyzeArrayInitializer(ai, null, scope, attribution);
         }
         if (expr instanceof io.jocompiler.frontend.ast.expr.ArrayAccessExpression aa) {
             return analyzeArrayAccess(aa, scope, attribution);
@@ -1029,25 +1060,55 @@ public final class SemanticAnalyzer {
     // M4: arrays, throw, try/catch, foreach
 
     /** {@code new T[expr]}: element type + int dimension. */
+    /** Array initializer {@code {e1, e2}}: elements analyzed, nested ok. */
+    private boolean analyzeArrayInitializer(
+            io.jocompiler.frontend.ast.expr.ArrayInitializerExpression ai,
+            String elementDescriptor, Scope scope, Attribution attribution) {
+        boolean ok = true;
+        for (Expression element : ai.elements()) {
+            if (element instanceof io.jocompiler.frontend.ast.expr.ArrayInitializerExpression nested) {
+                ok &= analyzeArrayInitializer(nested,
+                        elementDescriptor == null ? null
+                                : elementDescriptor.startsWith("[")
+                                        ? elementDescriptor.substring(1) : null,
+                        scope, attribution);
+            } else {
+                ok &= analyzeExpression(element, scope, attribution);
+            }
+        }
+        attribution.put(ai, elementDescriptor != null
+                ? TypeDescriptor.ofPrimitiveOrClass(elementDescriptor) : TypeDescriptor.OBJECT);
+        return ok;
+    }
+
     private boolean analyzeNewArray(io.jocompiler.frontend.ast.expr.NewArrayExpression na,
                                     Scope scope, Attribution attribution) {
-        if (na.dimensions().size() != 1) {
+        boolean ok = true;
+        for (Expression dimension : na.dimensions()) {
+            ok &= analyzeExpression(dimension, scope, attribution);
+            TypeDescriptor sizeType = attribution.get(dimension);
+            if (sizeType != null && !"I".equals(sizeType.descriptor())
+                    && !"C".equals(sizeType.descriptor())
+                    && !"B".equals(sizeType.descriptor())
+                    && !"S".equals(sizeType.descriptor())) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "array size must be an int, found " + sizeType,
+                        dimension.position());
+                return false;
+            }
+        }
+        if (na.dimensions().isEmpty()) {
             error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "multi-dimensional arrays are not supported in Milestone 4", na.position());
+                    "array creation needs a size or an initializer", na.position());
             return false;
         }
-        boolean ok = analyzeExpression(na.dimensions().get(0), scope, attribution);
-        TypeDescriptor sizeType = attribution.get(na.dimensions().get(0));
-        if (ok && !"I".equals(sizeType == null ? null : sizeType.descriptor())
-                && !"C".equals(sizeType == null ? null : sizeType.descriptor())
-                && !"B".equals(sizeType == null ? null : sizeType.descriptor())
-                && !"S".equals(sizeType == null ? null : sizeType.descriptor())) {
-            error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                    "array size must be an int, found " + sizeType, na.dimensions().get(0).position());
-            return false;
-        }
+        // the expression type: one array level per dimension
         TypeDescriptor element = sourceTypeToDescriptor(na.elementType().name(), 0);
-        attribution.put(na, TypeDescriptor.arrayOf(element));
+        TypeDescriptor result = TypeDescriptor.arrayOf(element);
+        for (int i = 1; i < na.dimensions().size(); i++) {
+            result = TypeDescriptor.arrayOf(result);
+        }
+        attribution.put(na, result);
         return ok;
     }
 
@@ -1470,7 +1531,37 @@ public final class SemanticAnalyzer {
         }
         if (vPrimitive && !tPrimitive) {
             String wrapper = wrapperOfPrimitive(v);
-            return wrapper != null && ("L" + wrapper + ";").equals(t);
+            if (wrapper == null) {
+                return false;
+            }
+            if (("L" + wrapper + ";").equals(t)) {
+                return true; // exact wrapper
+            }
+            // boxing to a SUPERTYPE of the wrapper (Object, Number...):
+            // walk the wrapper's hierarchy for the target class
+            String targetInternal = t.startsWith("L")
+                    ? t.substring(1, t.length() - 1) : null;
+            if (targetInternal != null) {
+                ClassMetadata current = lookup(wrapper);
+                int depth = 0;
+                while (current != null && depth < 64) {
+                    if (current.internalName().equals(targetInternal)) {
+                        return true;
+                    }
+                    for (String iface : current.interfaces()) {
+                        if (iface.equals(targetInternal)) {
+                            return true;
+                        }
+                    }
+                    String superName = current.superName();
+                    if (superName == null) {
+                        return false;
+                    }
+                    current = lookup(superName);
+                    depth++;
+                }
+            }
+            return false;
         }
         // reference assignability: identical, or value's class is a subtype
         // of target's class — walks the classpath hierarchy including
@@ -1803,27 +1894,48 @@ public final class SemanticAnalyzer {
                                                    MethodInvocationExpression call,
                                                    Attribution attribution) {
         List<ClassMetadata.Member> candidates = new ArrayList<>();
+        List<String> argTokens = descriptorTokens(argsDescriptor);
         for (ClassMetadata.Member m : owner.methods()) {
             if (!m.name().equals(name)) {
                 continue;
             }
             String params = methodParametersDescriptor(m.descriptor());
-            if (params.length() != argsDescriptor.length()) {
+            List<String> paramTokens = descriptorTokens(params);
+            if (paramTokens.size() != argTokens.size()) {
                 continue;
             }
             boolean matches = true;
-            for (int i = 1; i < params.length() - 1 && matches; i++) {
-                // i walks inside the parens only (position 0 is '(')
-                char want = params.charAt(i);
-                char have = argsDescriptor.charAt(i);
-                if (want == have) {
+            for (int i = 0; i < paramTokens.size() && matches; i++) {
+                String want = paramTokens.get(i);
+                String have = argTokens.get(i);
+                if (want.equals(have)) {
                     continue;
                 }
-                if (want == 'L' || want == '[' || have == 'L' || have == '[') {
-                    matches = false;
-                    break;
+                boolean wantRef = want.startsWith("L") || want.startsWith("[");
+                boolean haveRef = have.startsWith("L") || have.startsWith("[");
+                if (wantRef && !haveRef && have.length() == 1) {
+                    // boxing: primitive arg to a reference param the wrapper
+                    // extends/implements (f(5) with f(Number))
+                    String wrapper = wrapperOfPrimitive(have);
+                    if (wrapper == null
+                            || !referenceArgAssignable(owner, want, "L" + wrapper + ";")) {
+                        matches = false;
+                    }
+                    continue;
                 }
-                if (rankOf(String.valueOf(want)) < rankOf(String.valueOf(have))) {
+                if (wantRef != haveRef) {
+                    matches = false;
+                    continue;
+                }
+                if (wantRef) {
+                    // reference param: the arg must be assignable to it
+                    if (!referenceArgAssignable(owner, want, have)) {
+                        matches = false;
+                    }
+                    continue;
+                }
+                // primitives: widening only (int -> long)
+                if (rankOf(want) < rankOf(have)) {
                     matches = false;
                 }
             }
@@ -1831,7 +1943,82 @@ public final class SemanticAnalyzer {
                 candidates.add(m);
             }
         }
-        return candidates.size() == 1 ? candidates.get(0) : null;
+        if (candidates.isEmpty()) {
+            return null;
+        }
+        // several overloads (inherited re-declarations): prefer the first —
+        // the reader lists the class's own methods before the supers', and
+        // the class's own overload is the most specific resolution
+        return candidates.get(0);
+    }
+
+    /** Splits a parameter descriptor into per-argument descriptor tokens. */
+    private List<String> descriptorTokens(String paramsDescriptor) {
+        List<String> tokens = new ArrayList<>();
+        int i = 1; // skip '('
+        while (i < paramsDescriptor.length() && paramsDescriptor.charAt(i) != ')') {
+            int start = i;
+            while (paramsDescriptor.charAt(i) == '[') {
+                i++;
+            }
+            if (paramsDescriptor.charAt(i) == 'L') {
+                i = paramsDescriptor.indexOf(';', i) + 1;
+            } else {
+                i++;
+            }
+            tokens.add(paramsDescriptor.substring(start, i));
+        }
+        return tokens;
+    }
+
+    /** True when arg descriptor is assignable to a reference param. */
+    private boolean referenceArgAssignable(ClassMetadata owner, String paramDescriptor,
+                                            String argDescriptor) {
+        if (!paramDescriptor.startsWith("L") || !argDescriptor.startsWith("L")) {
+            return false;
+        }
+        if (paramDescriptor.equals(argDescriptor)) {
+            return true;
+        }
+        String paramClass = paramDescriptor.substring(1, paramDescriptor.length() - 1);
+        String argClass = argDescriptor.substring(1, argDescriptor.length() - 1);
+        // simple source names resolve through java.lang / classpath
+        if (lookup(paramClass) == null && lookup("java/lang/" + paramClass) != null) {
+            paramClass = "java/lang/" + paramClass;
+        }
+        // walk the arg's supertypes: interfaces included
+        ClassMetadata current = lookup(argClass);
+        int depth = 0;
+        while (current != null && depth < 64) {
+            if (current.internalName().equals(paramClass)) {
+                return true;
+            }
+            for (String iface : current.interfaces()) {
+                if (iface.equals(paramClass)) {
+                    return true;
+                }
+                ClassMetadata ifaceMeta = lookup(iface);
+                int d2 = 0;
+                while (ifaceMeta != null && d2 < 64) {
+                    if (paramClass.equals(ifaceMeta.internalName())) {
+                        return true;
+                    }
+                    String sup = ifaceMeta.superName();
+                    if (sup == null) {
+                        break;
+                    }
+                    ifaceMeta = lookup(sup);
+                    d2++;
+                }
+            }
+            String superName = current.superName();
+            if (superName == null) {
+                return false;
+            }
+            current = lookup(superName);
+            depth++;
+        }
+        return false;
     }
 
     private boolean isReferenceArg(Expression arg, Attribution attribution) {

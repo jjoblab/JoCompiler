@@ -458,6 +458,33 @@ public final class Parser {
         return parameters;
     }
 
+    /** Parses {@code {e1, e2, ...}} including nested initializers. */
+    private io.jocompiler.frontend.ast.expr.ArrayInitializerExpression parseArrayInitializer() {
+        SourcePosition start = current().position();
+        expect(TokenType.LBRACE);
+        List<Expression> elements = new ArrayList<>();
+        if (peek() != TokenType.RBRACE) {
+            while (true) {
+                if (peek() == TokenType.LBRACE) {
+                    elements.add(parseArrayInitializer());
+                } else {
+                    elements.add(parseExpression());
+                }
+                if (peek() == TokenType.COMMA) {
+                    take();
+                    // trailing comma allowed before }
+                    if (peek() == TokenType.RBRACE) {
+                        break;
+                    }
+                    continue;
+                }
+                break;
+            }
+        }
+        expect(TokenType.RBRACE);
+        return new io.jocompiler.frontend.ast.expr.ArrayInitializerExpression(start, elements);
+    }
+
     private List<VariableDeclarator> parseVariableDeclarators() {
         List<VariableDeclarator> declarators = new ArrayList<>();
         while (true) {
@@ -466,7 +493,11 @@ public final class Parser {
             Expression initializer = null;
             if (peek() == TokenType.ASSIGN) {
                 take();
-                initializer = parseExpression();
+                if (peek() == TokenType.LBRACE) {
+                    initializer = parseArrayInitializer();
+                } else {
+                    initializer = parseExpression();
+                }
             }
             declarators.add(new VariableDeclarator(start, name, initializer));
             if (peek() == TokenType.COMMA) {
@@ -673,14 +704,22 @@ public final class Parser {
             }
             case BREAK: {
                 take();
+                String label = null;
+                if (peek() == TokenType.IDENTIFIER) {
+                    label = take().text();
+                }
                 expect(TokenType.SEMICOLON);
-                out.add(new io.jocompiler.frontend.ast.stmt.BreakStatement(start));
+                out.add(new io.jocompiler.frontend.ast.stmt.BreakStatement(start, label));
                 return;
             }
             case CONTINUE: {
                 take();
+                String label = null;
+                if (peek() == TokenType.IDENTIFIER) {
+                    label = take().text();
+                }
                 expect(TokenType.SEMICOLON);
-                out.add(new io.jocompiler.frontend.ast.stmt.ContinueStatement(start));
+                out.add(new io.jocompiler.frontend.ast.stmt.ContinueStatement(start, label));
                 return;
             }
             case SWITCH: {
@@ -699,10 +738,17 @@ public final class Parser {
                     return;
                 }
                 Expression expr = parseExpression();
-                if (peek() == TokenType.COLON) {
-                    error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                            "labeled statements are not supported in Milestone 1", current());
-                    synchronizeToStatement();
+                if (peek() == TokenType.COLON && expr instanceof IdentifierExpression lid) {
+                    // label: statement — a loop label for break/continue
+                    take(); // ':'
+                    // labels apply to loops (and blocks); parse the next stmt
+                    List<Statement> inner = new ArrayList<>();
+                    parseStatement(inner);
+                    Statement labeled = inner.isEmpty()
+                            ? new io.jocompiler.frontend.ast.stmt.BlockStatement(start, List.of())
+                            : inner.get(0);
+                    out.add(new io.jocompiler.frontend.ast.stmt.LabeledStatement(start,
+                            lid.name(), labeled));
                     return;
                 }
                 expect(TokenType.SEMICOLON);
@@ -1379,10 +1425,24 @@ public final class Parser {
                     List<Expression> arguments = parseArguments();
                     return new MethodInvocationExpression(token.position(), null, "super", arguments);
                 }
-                error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                        "field access through 'super' is not supported (use this)",
-                        current());
-                return new IdentifierExpression(token.position(), "super");
+                if (peek() == TokenType.DOT) {
+                    // super.field / super.method(): parse the member like a
+                    // field access on the 'super' receiver
+                    take();
+                    String member = expectIdentifier("member after super.");
+                    if (peek() == TokenType.LPAREN) {
+                        List<Expression> arguments = parseArguments();
+                        return new MethodInvocationExpression(
+                                token.position(),
+                                new io.jocompiler.frontend.ast.expr.SuperExpression(token.position()),
+                                member, arguments);
+                    }
+                    return new io.jocompiler.frontend.ast.expr.FieldAccessExpression(
+                            token.position(),
+                            new io.jocompiler.frontend.ast.expr.SuperExpression(token.position()),
+                            member);
+                }
+                return new io.jocompiler.frontend.ast.expr.SuperExpression(token.position());
             }
             case NEW: {
                 take();
@@ -1413,13 +1473,32 @@ public final class Parser {
                     }
                 }
                 if (peek() == TokenType.LBRACKET) {
-                    // new T[expr] (single-dimension arrays in M4)
-                    take();
-                    Expression size = parseExpression();
-                    expect(TokenType.RBRACKET);
+                    // new T[expr] / new T[] {init} / new T[expr][expr]...
+                    List<Expression> dimensions = new ArrayList<>();
+                    boolean hasInitializer = false;
+                    int dims = 0;
+                    while (peek() == TokenType.LBRACKET) {
+                        take();
+                        dims++;
+                        if (peek() == TokenType.RBRACKET) {
+                            // empty dimension: new T[] {...} or new T[][n]
+                            take();
+                            hasInitializer = true;
+                            continue;
+                        }
+                        if (peek() == TokenType.LBRACE) {
+                            break;
+                        }
+                        dimensions.add(parseExpression());
+                        expect(TokenType.RBRACKET);
+                    }
                     TypeReference elementType = new TypeReference(token.position(), typeName, 0);
+                    if (hasInitializer && peek() == TokenType.LBRACE && dimensions.isEmpty()) {
+                        // new T[] { ... }: array initializer of the element type
+                        return parseArrayInitializer();
+                    }
                     return new io.jocompiler.frontend.ast.expr.NewArrayExpression(
-                            token.position(), elementType, List.of(size));
+                            token.position(), elementType, dimensions);
                 }
                 List<Expression> arguments = parseArguments();
                 return new io.jocompiler.frontend.ast.expr.NewObjectExpression(

@@ -18,6 +18,11 @@ public record TypeDescriptor(String descriptor) {
     public static final TypeDescriptor STRING = new TypeDescriptor("Ljava/lang/String;");
     public static final TypeDescriptor OBJECT = new TypeDescriptor("Ljava/lang/Object;");
 
+    /** From a raw descriptor string: primitives ("I") or class ("Ljava/lang/String;"). */
+    public static TypeDescriptor ofPrimitiveOrClass(String descriptor) {
+        return new TypeDescriptor(descriptor);
+    }
+
     /** Descriptor of a class type by internal name. */
     /** Descriptor of a single-primitive descriptor string (I, J, D, ...). */
     public static TypeDescriptor ofPrimitiveDescriptor(String primitive) {

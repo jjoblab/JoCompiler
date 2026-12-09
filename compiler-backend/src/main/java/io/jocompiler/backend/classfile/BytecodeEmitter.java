@@ -293,6 +293,12 @@ public final class BytecodeEmitter {
         return localTypes.size() - 1;
     }
 
+    /** Allocates a fresh local slot for a temporary (multi-dim arrays). */
+    public int freshTempSlot() {
+        maxLocals = maxLocals + 1;
+        return maxLocals;
+    }
+
     /** Drops any simulated operand-stack residue (statement boundaries). */
     public void clearSimulationStack() {
         stackTypes.clear();
@@ -451,6 +457,36 @@ public final class BytecodeEmitter {
     }
 
     /** Emits a long constant via lconst_n or ldc2_w. */
+    /** Emits {@code aconst_null}. */
+    public void emitAconstNull() {
+        instructions.add(new Instruction(0x01, new int[0], null, "aconst_null"));
+        push(VerificationType.NULL, "Ljava/lang/Object;");
+    }
+
+    /** Emits {@code lconst_0/1} or {@code ldc2_w}. */
+    public void emitFloatConstant(float value) {
+        if (value == 0f) {
+            emit(0x0b, "fconst_0");
+            push(VerificationType.FLOAT, "F");
+            return;
+        }
+        if (value == 1f) {
+            emit(0x0c, "fconst_1");
+            push(VerificationType.FLOAT, "F");
+            return;
+        }
+        if (value == 2f) {
+            emit(0x0d, "fconst_2");
+            push(VerificationType.FLOAT, "F");
+            return;
+        }
+        int poolIndex = pool.floatInfo(value);
+        // ldc: u1 index fits the classic form; assembler widens when needed
+        instructions.add(new Instruction(LDC, new int[]{poolIndex}, null,
+                "ldc " + value));
+        push(VerificationType.FLOAT, "F");
+    }
+
     public void emitLongConstant(long value) {
         if (value == 0) {
             instructions.add(new Instruction(0x09, new int[0], null, "lconst_0"));
@@ -605,6 +641,17 @@ public final class BytecodeEmitter {
         emitInvokeSpecial("java/lang/StringBuilder", "<init>", "()V");
     }
 
+    /** Emits a bare {@code dup} (duplicates the reference on top). */
+    public void emitDup() {
+        emit(DUP, "dup");
+        if (stackTypes.isEmpty()) {
+            throw new IllegalStateException("dup on empty stack");
+        }
+        stackTypes.add(stackTypes.get(stackTypes.size() - 1));
+        stackTypeNames.add(stackTypeNames.get(stackTypeNames.size() - 1));
+        maxStack = Math.max(maxStack, stackTypes.size());
+    }
+
     /** Emits {@code new owner}. */
     public void emitNew(String owner) {
         int poolIndex = pool.classInfo(owner);
@@ -734,6 +781,7 @@ public final class BytecodeEmitter {
             case "B" -> 8;
             case "S" -> 9;
             case "I" -> 10;
+            case "J" -> 11; // newarray has no long atype: 11 = T_LONG
             default -> -1;
         };
         if (atype == -1) {
@@ -811,6 +859,7 @@ public final class BytecodeEmitter {
             case 'B' -> BALOAD;
             case 'C' -> CALOAD;
             case 'S' -> SALOAD;
+            case 'Z' -> BALOAD; // booleans load as bytes
             default -> AALOAD;
         };
         instructions.add(new Instruction(opcode, new int[0], null, "arrayload"));
@@ -830,6 +879,7 @@ public final class BytecodeEmitter {
             case 'B' -> BASTORE;
             case 'C' -> CASTORE;
             case 'S' -> SASTORE;
+            case 'Z' -> BASTORE; // booleans store as bytes
             default -> AASTORE;
         };
         instructions.add(new Instruction(opcode, new int[0], null, "arraystore"));

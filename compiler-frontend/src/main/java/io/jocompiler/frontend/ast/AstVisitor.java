@@ -123,4 +123,19 @@ public interface AstVisitor<R, P> {
     default R visitCastExpression(io.jocompiler.frontend.ast.expr.CastExpression node, P param) {
         return null;
     }
+
+    /** Labeled statements: default returns null like other unhandled nodes. */
+    default R visitLabeledStatement(io.jocompiler.frontend.ast.stmt.LabeledStatement node, P param) {
+        return null;
+    }
+
+    /** Super receivers: default delegates to this handling. */
+    default R visitSuperExpression(io.jocompiler.frontend.ast.expr.SuperExpression node, P param) {
+        return null;
+    }
+
+    /** Array initializers: default returns null like other unhandled nodes. */
+    default R visitArrayInitializerExpression(io.jocompiler.frontend.ast.expr.ArrayInitializerExpression node, P param) {
+        return null;
+    }
 }
