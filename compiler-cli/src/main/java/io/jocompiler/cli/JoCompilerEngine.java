@@ -97,6 +97,7 @@ public final class JoCompilerEngine implements JavaCompiler {
                         (System.nanoTime() - start) / 1_000_000);
             }
 
+            java.util.List<SourceSnapshot> deferred = new java.util.ArrayList<>();
             for (SourceSnapshot snapshot : snapshots) {
                 if (cancelled) {
                     break;
@@ -117,8 +118,13 @@ public final class JoCompilerEngine implements JavaCompiler {
                 // ---- semantics
                 Attribution attribution = new Attribution();
                 SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, internalName);
+                int errorsBefore = reporter.all().size();
                 boolean ok = analyzer.analyze(unit, attribution);
                 if (!ok) {
+                    // unresolved symbols may refer to units later in this
+                    // batch: defer and retry once after the first pass
+                    reporter.truncate(errorsBefore);
+                    deferred.add(snapshot);
                     continue;
                 }
 
@@ -146,6 +152,48 @@ public final class JoCompilerEngine implements JavaCompiler {
                             io.jocompiler.api.diagnostics.DiagnosticCategory.IO,
                             io.jocompiler.api.diagnostics.DiagnosticCode.IO_ERROR,
                             "cannot write class file: " + e.getMessage(), null));
+                }
+            }
+
+            // second pass: units deferred for unresolved symbols are retried
+            // now that every other class of the batch is registered
+            for (SourceSnapshot snapshot : deferred) {
+                String internalName = null;
+                byte[] bytes = null;
+                Lexer lexer = new Lexer(snapshot.content(), snapshot.lineMap(), reporter);
+                List<Token> tokens = lexer.tokenize();
+                Parser parser = new Parser(tokens, snapshot.lineMap(), reporter);
+                CompilationUnit unit = parser.parseCompilationUnit();
+                if (unit.type() == null) {
+                    continue;
+                }
+                internalName = (unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/")
+                        + unit.type().name();
+                Attribution attribution = new Attribution();
+                SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, internalName);
+                if (!analyzer.analyze(unit, attribution)) {
+                    continue;
+                }
+                JvmBytecodeGenerator generator = new JvmBytecodeGenerator(attribution, reporter,
+                        request.options().targetVersion());
+                String fileName = Path.of(snapshot.file().id().path()).getFileName().toString();
+                bytes = generator.generate(unit, fileName);
+                if (bytes == null) {
+                    continue;
+                }
+                inMemory.register(internalName, bytes);
+                try {
+                    String relative = SourceManager.classFilePath(unit.packageName(), unit.type().name());
+                    Path target = request.outputDirectory().resolve(relative);
+                    Files.createDirectories(target.getParent());
+                    Files.write(target, bytes);
+                    writtenFiles.add(target);
+                    classes.put(internalName, bytes);
+                } catch (IOException writeFailure) {
+                    reporter.report(Diagnostic.of(io.jocompiler.api.diagnostics.DiagnosticSeverity.ERROR,
+                            io.jocompiler.api.diagnostics.DiagnosticCategory.IO,
+                            io.jocompiler.api.diagnostics.DiagnosticCode.IO_ERROR,
+                            "cannot write " + internalName + ": " + writeFailure.getMessage(), null));
                 }
             }
         } finally {

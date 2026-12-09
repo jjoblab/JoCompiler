@@ -18,6 +18,8 @@ public final class ClassDeclaration extends AstNode {
     private final List<MethodDeclaration> methods;
     private final List<FieldDeclaration> fields;
     private final List<ConstructorDeclaration> constructors;
+    /** Enum constant names; null for normal classes. */
+    private final List<String> enumConstants;
 
     public ClassDeclaration(SourcePosition position, String name,
                             List<Modifier> modifiers,
@@ -25,6 +27,23 @@ public final class ClassDeclaration extends AstNode {
                             List<ConstructorDeclaration> constructors,
                             List<MethodDeclaration> methods) {
         this(position, name, modifiers, null, fields, constructors, methods);
+    }
+
+    /** Enum form: super is java/lang/Enum and constants are declared. */
+    public ClassDeclaration(SourcePosition position, String name,
+                            List<Modifier> modifiers, String superName,
+                            List<FieldDeclaration> fields,
+                            List<ConstructorDeclaration> constructors,
+                            List<MethodDeclaration> methods,
+                            List<String> enumConstants) {
+        super(position);
+        this.name = name;
+        this.superName = superName;
+        this.modifiers = List.copyOf(modifiers);
+        this.methods = List.copyOf(methods);
+        this.fields = List.copyOf(fields);
+        this.constructors = List.copyOf(constructors);
+        this.enumConstants = enumConstants == null ? null : List.copyOf(enumConstants);
     }
 
     public ClassDeclaration(SourcePosition position, String name,
@@ -39,6 +58,7 @@ public final class ClassDeclaration extends AstNode {
         this.methods = List.copyOf(methods);
         this.fields = List.copyOf(fields);
         this.constructors = List.copyOf(constructors);
+        this.enumConstants = null;
     }
 
     public String name() {
@@ -48,6 +68,16 @@ public final class ClassDeclaration extends AstNode {
     /** Super class simple name as written, or null for Object. */
     public String superName() {
         return superName;
+    }
+
+    /** Enum constant names in declaration order; null for normal classes. */
+    public List<String> enumConstants() {
+        return enumConstants;
+    }
+
+    /** True when this declaration is an enum (superName is java/lang/Enum). */
+    public boolean isEnum() {
+        return enumConstants != null;
     }
 
     public List<Modifier> modifiers() {

@@ -30,6 +30,13 @@ public final class DiagnosticReporter {
         return List.copyOf(diagnostics);
     }
 
+    /** Drops diagnostics beyond the given count (deferred-retry support). */
+    public void truncate(int count) {
+        while (diagnostics.size() > count) {
+            diagnostics.remove(diagnostics.size() - 1);
+        }
+    }
+
     public int errorCount() {
         int count = 0;
         for (Diagnostic d : diagnostics) {

@@ -405,6 +405,19 @@ public final class BytecodeEmitter {
         setLocal(slot, verificationTypeOf(descriptor), descriptor);
     }
 
+    /**
+     * Stores a reference local whose declared type is wider than the stored
+     * value: the verifier types the slot from the stored VALUE (e.g. String
+     * into an Object local), so the simulation adopts the value type.
+     */
+    public void emitStoreTypedValue(int slot, String declaredDescriptor,
+                                     String actualValueDescriptor) {
+        pop();
+        instructions.add(new Instruction(ASTORE, new int[]{slot}, null,
+                "store " + slot + " " + declaredDescriptor));
+        setLocal(slot, verificationTypeOf(actualValueDescriptor), actualValueDescriptor);
+    }
+
     /** Emits {@code iinc slot, delta} (slot must hold an int). */
     public void emitIinc(int slot, int delta) {
         instructions.add(new Instruction(IINC, new int[]{slot, delta}, null,
@@ -417,6 +430,22 @@ public final class BytecodeEmitter {
         instructions.add(new Instruction(GETSTATIC, new int[]{poolIndex}, null,
                 "getstatic " + owner + "." + name));
         push(verificationTypeOf(descriptor), descriptor);
+    }
+
+    /** Emits {@code putstatic}: pops the value. */
+    public void emitPutStatic(String owner, String name, String descriptor) {
+        pop();
+        int poolIndex = pool.fieldRef(owner, name, descriptor);
+        instructions.add(new Instruction(0xb3, new int[]{poolIndex}, null,
+                "putstatic " + owner + "." + name));
+    }
+
+    /** Emits {@code ldc <class>}: pushes the Class object. */
+    public void emitLdcClass(String internalName) {
+        int poolIndex = pool.classInfo(internalName);
+        instructions.add(new Instruction(0x12, new int[]{poolIndex}, null,
+                "ldc class " + internalName));
+        push(VerificationType.OBJECT, "Ljava/lang/Class;");
     }
 
     /** Emits {@code getfield}: pops the receiver, pushes the value. */
@@ -601,13 +630,26 @@ public final class BytecodeEmitter {
         push(VerificationType.OBJECT, "[L" + elementInternalName + ";");
     }
 
+    /** Emits {@code instanceof <class>}: pops the reference, pushes boolean. */
+    public void emitInstanceof(String internalName) {
+        pop();
+        instructions.add(new Instruction(0xc1, new int[]{pool.classInfo(internalName)}, null,
+                "instanceof " + internalName));
+        push(VerificationType.INTEGER, "I");
+    }
+
     /** Emits {@code checkcast <class>}: reference stays, retyped in simulation. */
     public void emitCheckCast(String internalName) {
         // pop and push the same reference: the type narrows
         pop();
         instructions.add(new Instruction(0xc0, new int[]{pool.classInfo(internalName)}, null,
                 "checkcast " + internalName));
-        push(VerificationType.OBJECT, "L" + internalName + ";");
+        if (internalName.startsWith("[")) {
+            // array class: the verification name is the descriptor itself
+            push(VerificationType.OBJECT, internalName);
+        } else {
+            push(VerificationType.OBJECT, "L" + internalName + ";");
+        }
     }
 
     /** Emits {@code arraylength}: pops the array, pushes the int. */
@@ -909,7 +951,7 @@ public final class BytecodeEmitter {
         Label label = instruction.label();
         switch (instruction.opcode()) {
             case LDC, NEWARRAY -> writeU1(out, operands[0]);
-            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8, 0xc0 -> writeU2(out, operands[0]);
+            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8, 0xc0, 0xb3, 0xc1 -> writeU2(out, operands[0]);
             case ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE, ASTORE ->
                 writeU1(out, operands[0]);
             case BIPUSH -> writeU1(out, operands[0]);
@@ -964,7 +1006,7 @@ public final class BytecodeEmitter {
             case LDC, ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE,
                     ASTORE, BIPUSH, NEWARRAY -> 2;
             case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW,
-                    SIPUSH, 0xbd, 0xb8, 0xc0 -> 3;
+                    SIPUSH, 0xbd, 0xb8, 0xc0, 0xb3, 0xc1 -> 3;
             case IINC -> 3;
             default -> instruction.label() != null || instruction.operands().length == 1 ? 3 : 1;
         };

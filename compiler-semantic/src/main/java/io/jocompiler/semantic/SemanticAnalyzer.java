@@ -325,9 +325,10 @@ public final class SemanticAnalyzer {
             return false;
         }
         if (selectorType == null
-                || (!isIntegral(selectorType) && !isStringType(selectorType))) {
+                || (!isIntegral(selectorType) && !isStringType(selectorType)
+                    && !isEnumType(selectorType))) {
             error(DiagnosticCode.SEM_TYPE_MISMATCH,
-                    "switch selector must be int, byte, short, char or String (enums arrive in M6)",
+                    "switch selector must be an int, byte, short, char, String or enum",
                     sw.selector().position());
             return false;
         }
@@ -335,7 +336,23 @@ public final class SemanticAnalyzer {
         Scope switchScope = new Scope(scope);
         for (var c : sw.cases()) {
             if (c.constant() != null) {
-                boolean constOk = analyzeExpression(c.constant(), switchScope, attribution);
+                boolean constOk = true;
+                if (isEnumType(selectorType)
+                        && c.constant() instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression id
+                        && scope.lookup(id.name()) == null) {
+                    // unqualified enum constant: attribute to the selector
+                    // enum type and mark for the if_acmpeq lowering
+                    attribution.put(c.constant(), selectorType);
+                    attribution.put("enumCaseConstant:" + System.identityHashCode(c.constant()),
+                            TypeDescriptor.BOOLEAN);
+                } else if (isEnumType(selectorType)
+                        && c.constant() instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa
+                        && fa.name().equals(c.constant().toString())) {
+                    // qualified Color.RED: analyse normally below
+                    constOk = analyzeExpression(c.constant(), switchScope, attribution);
+                } else {
+                    constOk = analyzeExpression(c.constant(), switchScope, attribution);
+                }
                 TypeDescriptor constantType = attribution.get(c.constant());
                 if (constOk && selectorType != null
                         && !isCaseLabelCompatible(selectorType, constantType)) {
@@ -356,7 +373,40 @@ public final class SemanticAnalyzer {
         if (isStringType(selector)) {
             return isStringType(label);
         }
+        if (isEnumType(selector)) {
+            // case labels are unqualified enum constants (Color.RED or RED)
+            return isEnumType(label) || label.isReference();
+        }
         return isIntegral(label) && isIntegral(selector);
+    }
+
+    /** True when the descriptor names the compiled enum or extends Enum. */
+    private boolean isEnumType(TypeDescriptor type) {
+        if (type == null || !type.isReference()) {
+            return false;
+        }
+        String internal = type.internalClassName();
+        if (internal == null) {
+            return false;
+        }
+        ClassMetadata metadata = classpathLookup(internal);
+        if (metadata == null) {
+            return false;
+        }
+        String ancestor = metadata.internalName();
+        int depth = 0;
+        while (ancestor != null && depth < 64) {
+            if ("java/lang/Enum".equals(ancestor)) {
+                return true;
+            }
+            ClassMetadata current = classpathLookup(ancestor);
+            if (current == null) {
+                return false;
+            }
+            ancestor = current.superName();
+            depth++;
+        }
+        return false;
     }
 
     // ------------------------------------------------------------------
@@ -425,7 +475,14 @@ public final class SemanticAnalyzer {
                 attribution.put(id, new TypeDescriptor(staticField.descriptor()));
                 return true;
             }
-            // 4) class of the java.lang default import (System...)
+            // 4) any class on the classpath under its simple name (enums
+            //    and compiled classes of this batch)
+            ClassMetadata own = lookup(id.name());
+            if (own != null) {
+                attribution.put(id, TypeDescriptor.ofClass(id.name()));
+                return true;
+            }
+            // 5) class of the java.lang default import (System...)
             String candidate = "java/lang/" + id.name();
             ClassMetadata cls = lookup(candidate);
             if (cls != null) {
@@ -534,10 +591,21 @@ public final class SemanticAnalyzer {
                 return false;
             }
             if (io.bindingName() != null) {
-                error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                        "type patterns are not supported in Milestone 2 (planned: M6)",
-                        io.position());
-                return false;
+                // M6 pattern binding: a local of the tested type, assigned
+                // only when the test holds (flow-scoping subset: valid in
+                // the then-branch of if/while conditions)
+                TypeDescriptor testedType = sourceTypeToDescriptor(
+                        resolveClassName(io.type().name()) != null
+                                ? resolveClassName(io.type().name()) : io.type().name(),
+                        io.type().arrayDimensions());
+                Scope.LocalVariable binding = new Scope.LocalVariable(io.bindingName(),
+                        testedType, nextLocalSlot);
+                binding.markAssigned();
+                nextLocalSlot += binding.isTwoSlot() ? 2 : 1;
+                maxLocals = Math.max(maxLocals, nextLocalSlot);
+                scope.declare(binding);
+                attribution.put("patternSlot:" + System.identityHashCode(io),
+                        new TypeDescriptor(String.valueOf(binding.slot())));
             }
             attribution.put(io, TypeDescriptor.BOOLEAN);
             return ok;
@@ -1435,6 +1503,12 @@ public final class SemanticAnalyzer {
         callDescriptors.put(call, new TypeDescriptor(method.descriptor()));
         attribution.put("callDescriptor:" + System.identityHashCode(call),
                 new TypeDescriptor(method.descriptor()));
+        // static members resolved through a class qualifier lower to
+        // invokestatic (no receiver on the stack)
+        if (method.isStatic()) {
+            attribution.put("staticMethod:" + System.identityHashCode(call),
+                    TypeDescriptor.BOOLEAN);
+        }
         return true;
     }
 
@@ -1463,14 +1537,29 @@ public final class SemanticAnalyzer {
                                                String argsDescriptor,
                                                MethodInvocationExpression call,
                                                Attribution attribution) {
-        ClassMetadata.Member method = owner.findMethod(name, argsDescriptor + "V");
-        if (method == null) {
-            method = findFlexibleMatch(owner, name, argsDescriptor, call, attribution);
+        // walk the superclass chain: the method may be inherited (e.g.
+        // ordinal() from java/lang/Enum on a compiled enum)
+        ClassMetadata current = owner;
+        int depth = 0;
+        while (current != null && depth < 64) {
+            ClassMetadata.Member method = current.findMethod(name, argsDescriptor + "V");
+            if (method == null) {
+                method = findFlexibleMatch(current, name, argsDescriptor, call, attribution);
+            }
+            if (method == null) {
+                method = findWideningMatch(current, name, argsDescriptor, call, attribution);
+            }
+            if (method != null) {
+                return method;
+            }
+            String superName = current.superName();
+            if (superName == null) {
+                break;
+            }
+            current = lookup(superName);
+            depth++;
         }
-        if (method == null) {
-            method = findWideningMatch(owner, name, argsDescriptor, call, attribution);
-        }
-        return method;
+        return null;
     }
 
     private ClassMetadata.Member findFlexibleMatch(ClassMetadata owner, String name,

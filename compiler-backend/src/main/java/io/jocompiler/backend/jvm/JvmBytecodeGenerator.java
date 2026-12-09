@@ -89,8 +89,15 @@ public final class JvmBytecodeGenerator {
         superInternalName = unit.type().superName() == null ? "java/lang/Object"
                 : resolveSuperOf(unit.type().superName(), unit);
 
+        // ACC_PUBLIC|ACC_SUPER|ACC_ENUM for enums so Enum.valueOf works
+        int classFlags = unit.type().isEnum() ? 0x4021 : 0x0021;
         ClassFileWriter writer = new ClassFileWriter(targetVersion, internalClassName,
-                superInternalName, 0x0021, sourceFileName, pool);
+                superInternalName, classFlags, sourceFileName, pool);
+
+        if (unit.type().isEnum()) {
+            generateEnum(unit, writer);
+            return writer.toByteArray();
+        }
 
         // fields
         for (var field : unit.type().fields()) {
@@ -140,6 +147,90 @@ public final class JvmBytecodeGenerator {
         }
         String pkg = unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/";
         return pkg + superName;
+    }
+
+    /**
+     * Generates an enum: static final constant fields, a synthetic
+     * constructor (name, ordinal) calling Enum's, <clinit> building the
+     * constants and $VALUES, values() and valueOf(String).
+     */
+    private void generateEnum(CompilationUnit unit, ClassFileWriter writer) {
+        String enumName = internalClassName;
+        String selfDescriptor = "L" + enumName + ";";
+        String arrayDescriptor = "[" + selfDescriptor;
+        java.util.List<String> constants = unit.type().enumConstants();
+
+        // static final fields for the constants
+        for (String constant : constants) {
+            writer.addField(0x0019, constant, selfDescriptor); // public static final
+        }
+        writer.addField(0x001A, "$VALUES", arrayDescriptor); // private static final
+
+        // synthetic <init>(String name, int ordinal) calling Enum's
+        BytecodeEmitter ctorEmitter = new BytecodeEmitter(pool);
+        ctorEmitter.reserveLocals(java.util.List.of("Ljava/lang/String;", "I"), true);
+        ctorEmitter.emitLoadLocal(0, selfDescriptor);
+        ctorEmitter.emitLoadLocal(1, "Ljava/lang/String;");
+        ctorEmitter.emitLoadLocal(2, "I");
+        ctorEmitter.emitInvokeSpecial("java/lang/Enum", "<init>",
+                "(Ljava/lang/String;I)V");
+        ctorEmitter.emitReturn("V");
+        writer.addMethod(0x0002, "<init>", "(Ljava/lang/String;I)V",
+                ctorEmitter.assemble(), 4, 3, new int[0]);
+
+        // <clinit>: new Color("RED", i) for each constant; $VALUES array
+        BytecodeEmitter clinit = new BytecodeEmitter(pool);
+        clinit.declareLocal(0, arrayDescriptor);
+        clinit.emitIntConstant(constants.size());
+        clinit.emitANewArray(enumName);
+        clinit.emitStoreLocal(0, arrayDescriptor);
+        for (int i = 0; i < constants.size(); i++) {
+            String constant = constants.get(i);
+            clinit.emitNew(enumName);
+            clinit.emit(0x59, "dup");
+            clinit.pushRaw(1);
+            clinit.emitLdcString(constant);
+            clinit.emitIntConstant(i);
+            clinit.emitInvokeSpecial(enumName, "<init>", "(Ljava/lang/String;I)V");
+            clinit.emitPutStatic(enumName, constant, selfDescriptor);
+            clinit.emitLoadLocal(0, arrayDescriptor);
+            clinit.emitIntConstant(i);
+            clinit.emitGetStatic(enumName, constant, selfDescriptor);
+            clinit.emitArrayStore(selfDescriptor);
+        }
+        // store the filled array into $VALUES, then clone it back so $VALUES
+        // is never aliased (javac-style defensive copy)
+        clinit.emitLoadLocal(0, arrayDescriptor);
+        clinit.emitPutStatic(enumName, "$VALUES", arrayDescriptor);
+        clinit.emitGetStatic(enumName, "$VALUES", arrayDescriptor);
+        // clone the array through Object.clone
+        clinit.emitInvokeVirtual("java/lang/Object", "clone", "()Ljava/lang/Object;");
+        clinit.emitCheckCast(arrayDescriptor);
+        clinit.emitPutStatic(enumName, "$VALUES", arrayDescriptor);
+        clinit.emitReturn("V");
+        writer.addMethod(0x0008, "<clinit>", "()V", clinit.assemble(),
+                clinit.maxStack(), clinit.maxLocals(), new int[0]);
+
+        // values(): return $VALUES.clone();
+        BytecodeEmitter values = new BytecodeEmitter(pool);
+        values.emitGetStatic(enumName, "$VALUES", arrayDescriptor);
+        values.emitInvokeVirtual("java/lang/Object", "clone", "()Ljava/lang/Object;");
+        values.emitCheckCast(arrayDescriptor);
+        values.emitReturn(arrayDescriptor);
+        writer.addMethod(0x0009, "values", "()" + arrayDescriptor, values.assemble(),
+                values.maxStack(), values.maxLocals(), new int[0]);
+
+        // valueOf(String): Enum.valueOf(Color.class, name)
+        BytecodeEmitter valueOf = new BytecodeEmitter(pool);
+        valueOf.reserveLocals(java.util.List.of("Ljava/lang/String;"), false);
+        valueOf.emitLdcClass(enumName);
+        valueOf.emitLoadLocal(0, "Ljava/lang/String;");
+        valueOf.emitInvokeStatic("java/lang/Enum", "valueOf",
+                "(Ljava/lang/Class;Ljava/lang/String;)Ljava/lang/Enum;");
+        valueOf.emitCheckCast(enumName);
+        valueOf.emitReturn(selfDescriptor);
+        writer.addMethod(0x0009, "valueOf", "(Ljava/lang/String;)" + selfDescriptor,
+                valueOf.assemble(), valueOf.maxStack(), valueOf.maxLocals(), new int[0]);
     }
 
     private String constructorDescriptorOf(io.jocompiler.frontend.ast.ConstructorDeclaration ctor) {
@@ -374,11 +465,18 @@ public final class JvmBytecodeGenerator {
             for (var declarator : local.variables()) {
                 if (declarator.initializer() != null) {
                     generateExpression(declarator.initializer(), emitter, localSlots);
-                    // implicit conversion if narrower local type
+                    String valueType = typeOf(declarator.initializer()).descriptor();
                     emitConversionTo(emitter, typeOf(declarator.initializer()),
                             typeDescriptor);
                     int slot = allocateSlot(localSlots, declarator.name(), typeDescriptor, emitter);
-                    emitter.emitStoreLocal(slot, typeDescriptor);
+                    if (typeDescriptor.startsWith("L") && valueType.startsWith("L")
+                            && !typeDescriptor.equals(valueType)) {
+                        // wider declared type: the verifier types the slot
+                        // from the stored value
+                        emitter.emitStoreTypedValue(slot, typeDescriptor, valueType);
+                    } else {
+                        emitter.emitStoreLocal(slot, typeDescriptor);
+                    }
                 } else {
                     // reserve the slot with a TOP (unusable) type until assigned
                     allocateSlot(localSlots, declarator.name(), typeDescriptor, emitter);
@@ -576,6 +674,11 @@ public final class JvmBytecodeGenerator {
     private void generateSwitch(SwitchStatement sw, BytecodeEmitter emitter,
                                 Map<String, Integer> localSlots) {
         emitter.markLine(sw.position().line());
+        String selectorDescriptor = typeOf(sw.selector()).descriptor();
+        if (selectorDescriptor.startsWith("L")) {
+            generateEnumSwitch(sw, emitter, localSlots);
+            return;
+        }
         generateExpression(sw.selector(), emitter, localSlots);
         // selector must be int on the stack: convert narrower integral types
         emitConversionTo(emitter, typeOf(sw.selector()), "I");
@@ -617,6 +720,75 @@ public final class JvmBytecodeGenerator {
             loops.pop();
         }
         emitter.bind(endLabel);
+    }
+
+    /**
+     * Switch over an enum: lowered to a chain of reference comparisons
+     * (getstatic constant, if_acmpeq), one per case; default last.
+     */
+    private void generateEnumSwitch(SwitchStatement sw, BytecodeEmitter emitter,
+                                   Map<String, Integer> localSlots) {
+        String enumInternal = typeOf(sw.selector()).internalClassName();
+        BytecodeEmitter.Label endLabel = emitter.newLabel();
+        // the selector lives in a temp local; each comparison re-reads it
+        Map<String, Integer> switchSlots = new HashMap<>(localSlots);
+        int selectorSlot = allocateSlot(switchSlots, "$sw" + System.identityHashCode(sw),
+                "L" + enumInternal + ";", emitter);
+        generateExpression(sw.selector(), emitter, localSlots);
+        emitter.emitStoreLocal(selectorSlot, "L" + enumInternal + ";");
+
+        // compare against each constant: if_acmpne -> next comparison
+        BytecodeEmitter.Label nextComparison = emitter.newLabel();
+        emitter.bind(nextComparison);
+        for (var c : sw.cases()) {
+            if (c.isDefault()) {
+                continue;
+            }
+            BytecodeEmitter.Label thisNext = emitter.newLabel();
+            emitter.emitLoadLocal(selectorSlot, "L" + enumInternal + ";");
+            String constantName = enumConstantName(c.constant());
+            emitter.emitGetStatic(enumInternal, constantName, "L" + enumInternal + ";");
+            // not equal -> next comparison; equal -> body
+            emitter.emitBranch(0xa6 /* if_acmpne */, thisNext, 2, "if not this case");
+            loops.push(new LoopContext(endLabel, endLabel));
+            for (Statement s : c.statements()) {
+                generateStatement(s, emitter, localSlots);
+            }
+            loops.pop();
+            if (bodyCanFallThrough(c)) {
+                emitter.emitGoto(endLabel, "break");
+            }
+            emitter.bind(thisNext);
+        }
+        // default body (or fall out when no default)
+        for (var c : sw.cases()) {
+            if (c.isDefault()) {
+                loops.push(new LoopContext(endLabel, endLabel));
+                for (Statement s : c.statements()) {
+                    generateStatement(s, emitter, localSlots);
+                }
+                loops.pop();
+            }
+        }
+        emitter.bind(endLabel);
+    }
+
+    /** True when the case body ends with a jump (no fall-through). */
+    private boolean bodyCanFallThrough(io.jocompiler.frontend.ast.stmt.SwitchStatement.SwitchCase c) {
+        return c.statements().isEmpty()
+                || statementCanCompleteNormally(c.statements().get(c.statements().size() - 1));
+    }
+
+    /** Name of an enum case constant: unqualified RED or qualified Color.RED. */
+    private String enumConstantName(Expression constant) {
+        if (constant instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression id) {
+            return id.name();
+        }
+        if (constant instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa) {
+            return fa.name();
+        }
+        internalError("enum case constant must be a name", constant.position());
+        return "<error>";
     }
 
     private int intValueOf(Expression constant) {
@@ -723,6 +895,14 @@ public final class JvmBytecodeGenerator {
             generateBinary(bin, emitter, localSlots);
             return;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.InstanceOfExpression io) {
+            // operand; instanceof T (pattern binding handled by the caller's
+            // condition lowering: dup + branch + checkcast + astore)
+            generateExpression(io.operand(), emitter, localSlots);
+            String tested = testedTypeInternal(io);
+            emitter.emitInstanceof(tested);
+            return;
+        }
         if (expr instanceof io.jocompiler.frontend.ast.expr.ThisExpression) {
             emitter.emitLoadLocal(0, "L" + internalClassName + ";");
             return;
@@ -821,6 +1001,16 @@ public final class JvmBytecodeGenerator {
                     "callDescriptor:" + System.identityHashCode(call));
             String callDescriptor = resolved != null ? resolved.descriptor()
                     : callDescriptor(call);
+            // static method through a class qualifier (Color.values()): the
+            // receiver expression pushed nothing — invokestatic
+            boolean classQualifier = call.receiver() instanceof IdentifierExpression idq
+                    && !localSlots.containsKey(idq.name());
+            boolean staticResolved = attribution.get(
+                    "staticMethod:" + System.identityHashCode(call)) != null;
+            if (classQualifier && staticResolved) {
+                emitter.emitInvokeStatic(owner, call.name(), callDescriptor);
+                return;
+            }
             emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
             // generics: cast the erased Object return to the substituted type
             if (attribution.get("castAfterCall:" + System.identityHashCode(call)) != null) {
@@ -1067,6 +1257,15 @@ public final class JvmBytecodeGenerator {
             case "D" -> "java/lang/Double";
             default -> null;
         };
+    }
+
+    /** Internal name of an instanceof tested type. */
+    private String testedTypeInternal(io.jocompiler.frontend.ast.expr.InstanceOfExpression io) {
+        String name = io.type().name();
+        if (name.contains(".")) {
+            return name.replace('.', '/');
+        }
+        return "java/lang/" + name;
     }
 
     /** Internal name of the class being instantiated. */
@@ -1357,6 +1556,33 @@ public final class JvmBytecodeGenerator {
      */
     private void generateCondition(Expression condition, BytecodeEmitter.Label falseTarget,
                                    BytecodeEmitter emitter, Map<String, Integer> localSlots) {
+        // instanceof pattern in condition context: slot pre-nulled so every
+        // branch frame sees it defined; operand, dup, instanceof, ifeq
+        // false; checkcast, astore binding
+        if (condition instanceof io.jocompiler.frontend.ast.expr.InstanceOfExpression io
+                && io.bindingName() != null) {
+            String tested = testedTypeInternal(io);
+            String patternSlotValue = attribution.get(
+                    "patternSlot:" + System.identityHashCode(io)).descriptor();
+            int slot = Integer.parseInt(patternSlotValue);
+            // pattern on a variable (M6 subset). The binding slot is
+            // pre-nulled with the binding type so every branch frame sees
+            // it defined (null is assignable to the binding type).
+            emitter.emit(0x01, "aconst_null");
+            emitter.pushRaw(1);
+            emitter.emitStoreLocal(slot, "L" + tested + ";");
+            // test
+            generateExpression(io.operand(), emitter, localSlots);
+            emitter.emitInstanceof(tested);
+            emitter.emitBranch(0x99 /* ifeq */, falseTarget, 1, "if not instance -> false");
+            // then-path: reload the operand, cast and store the binding
+            generateExpression(io.operand(), emitter, localSlots);
+            emitter.emitCheckCast(tested);
+            emitter.emitStoreLocal(slot, "L" + tested + ";");
+            // the binding name resolves to this slot inside the then-branch
+            localSlots.put(io.bindingName(), slot);
+            return;
+        }
         if (condition instanceof BinaryExpression bin && isComparison(bin.operator())) {
             // direct comparison: operands then if_icmp<op> to falseTarget
             String promotion = promotionTypeOf(bin);

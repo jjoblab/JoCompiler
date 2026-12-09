@@ -121,10 +121,12 @@ public final class Parser {
         List<Modifier> modifiers = parseModifiers();
         if (peek() == TokenType.CLASS) {
             take();
-        } else if (peek() == TokenType.INTERFACE || peek() == TokenType.ENUM
-                || peek() == TokenType.RECORD || peek() == TokenType.AT) {
+        } else if (peek() == TokenType.ENUM) {
+            return parseEnumDeclaration(start, modifiers);
+        } else if (peek() == TokenType.INTERFACE || peek() == TokenType.RECORD
+                || peek() == TokenType.AT) {
             error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "interfaces, enums and records are not supported in Milestone 1 (planned: M3/M6)", current());
+                    "interfaces and records are not supported in v1 (planned: M6 for records)", current());
             // Recover: skip to EOF to avoid cascading errors.
             while (peek() != TokenType.EOF) {
                 take();
@@ -181,6 +183,38 @@ public final class Parser {
             return null;
         }
         return new ClassDeclaration(start, name, modifiers, superName, fields, constructors, methods);
+    }
+
+    /**
+     * enum Name { A, B, C } — M6 subset: plain constants (no constructor
+     * arguments, no constant bodies); methods in the body are allowed.
+     */
+    private ClassDeclaration parseEnumDeclaration(SourcePosition start, List<Modifier> modifiers) {
+        expect(TokenType.ENUM);
+        String name = expectIdentifier("enum name");
+        expect(TokenType.LBRACE);
+        List<String> constants = new ArrayList<>();
+        while (peek() == TokenType.IDENTIFIER) {
+            constants.add(take().text());
+            if (peek() == TokenType.COMMA) {
+                take();
+                continue;
+            }
+            break;
+        }
+        // trailing semicolon before optional members
+        if (peek() == TokenType.SEMICOLON) {
+            take();
+        }
+        List<MethodDeclaration> methods = new ArrayList<>();
+        List<FieldDeclaration> noFields = new ArrayList<>();
+        List<ConstructorDeclaration> noCtors = new ArrayList<>();
+        while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+            parseClassMember(name, noFields, new ArrayList<>(), methods);
+        }
+        expect(TokenType.RBRACE);
+        return new ClassDeclaration(start, name, modifiers, "java/lang/Enum",
+                noFields, noCtors, methods, constants);
     }
 
     /**
