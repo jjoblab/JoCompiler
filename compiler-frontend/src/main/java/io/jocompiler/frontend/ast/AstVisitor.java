@@ -118,4 +118,9 @@ public interface AstVisitor<R, P> {
     default R visitSwitchExpression(io.jocompiler.frontend.ast.expr.SwitchExpression node, P param) {
         return null;
     }
+
+    /** Cast expressions: default returns null like other unhandled nodes. */
+    default R visitCastExpression(io.jocompiler.frontend.ast.expr.CastExpression node, P param) {
+        return null;
+    }
 }

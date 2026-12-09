@@ -9,12 +9,22 @@ public final class CompilationUnit extends AstNode {
     private final String packageName;
     private final String className;
     private final ClassDeclaration type;
+    /** Every top-level type of this unit (M6: multi-class files). */
+    private final java.util.List<ClassDeclaration> types;
 
     public CompilationUnit(SourcePosition position, String packageName, ClassDeclaration type) {
+        this(position, packageName, type,
+                type == null ? java.util.List.of() : java.util.List.of(type));
+    }
+
+    /** Multi-type form: the first type is the primary one. */
+    public CompilationUnit(SourcePosition position, String packageName,
+                            ClassDeclaration type, java.util.List<ClassDeclaration> types) {
         super(position);
         this.packageName = packageName;
-        this.className = type == null ? null : type.name();
         this.type = type;
+        this.types = java.util.List.copyOf(types);
+        this.className = type == null ? null : type.name();
     }
 
     /** Package name, empty string for the default package. */
@@ -22,9 +32,14 @@ public final class CompilationUnit extends AstNode {
         return packageName == null ? "" : packageName;
     }
 
-    /** The single top-level class declared in this unit (M1 scope). */
+    /** The primary top-level class declared in this unit. */
     public ClassDeclaration type() {
         return type;
+    }
+
+    /** All top-level types declared in this unit. */
+    public java.util.List<ClassDeclaration> types() {
+        return types;
     }
 
     /** Fully qualified binary name, e.g. {@code demo.HelloWorld}. */

@@ -108,9 +108,28 @@ public final class Parser {
                 take();
             }
         }
-        ClassDeclaration type = parseClassDeclaration();
-        return new CompilationUnit(type == null ? lineMap.positionOf(0) : type.position(),
-                packageName, type);
+        // multiple top-level types per file (M6)
+        java.util.List<ClassDeclaration> types = new ArrayList<>();
+        while (peek() != TokenType.EOF) {
+            ClassDeclaration type = parseClassDeclaration();
+            if (type != null) {
+                types.add(type);
+            }
+            // recovery: a failed declaration may have stopped mid-file
+            if (peek() != TokenType.CLASS && peek() != TokenType.INTERFACE
+                    && peek() != TokenType.ENUM && peek() != TokenType.RECORD
+                    && peek() != TokenType.AT && peek() != TokenType.EOF) {
+                // skip to the next type keyword
+                while (peek() != TokenType.CLASS && peek() != TokenType.INTERFACE
+                        && peek() != TokenType.ENUM && peek() != TokenType.RECORD
+                        && peek() != TokenType.EOF) {
+                    take();
+                }
+            }
+        }
+        ClassDeclaration primary = types.isEmpty() ? null : types.get(0);
+        return new CompilationUnit(primary == null ? lineMap.positionOf(0) : primary.position(),
+                packageName, primary, types);
     }
 
     // ==================================================================
@@ -475,6 +494,18 @@ public final class Parser {
     /** Parses a type: name with optional array dims. */
     private TypeReference parseTypeReference() {
         Token start = current();
+        // primitive type names are keywords, not identifiers
+        TokenType t = peek();
+        if (isPrimitiveType(t)) {
+            take();
+            int dims = 0;
+            while (peek() == TokenType.LBRACKET) {
+                take();
+                expect(TokenType.RBRACKET);
+                dims++;
+            }
+            return new TypeReference(start.position(), primitiveNameOf(t), dims);
+        }
         String name = IdentifierOrKeywordAsName();
         while (peek() == TokenType.DOT) {
             take();
@@ -919,6 +950,81 @@ public final class Parser {
                 || next == TokenType.YIELD || next == TokenType.SEALED || next == TokenType.PERMITS;
     }
 
+    /**
+     * Cast lookahead: '(' primitive-or-name ')' — an identifier after the
+     * closing paren (not '(' which would be a parenthesised expression
+     * followed by a call, not a cast).
+     */
+    private boolean isCastTypeAhead() {
+        TokenType afterParen = peek(1);
+        if (!isPrimitiveType(afterParen) && afterParen != TokenType.IDENTIFIER) {
+            return false;
+        }
+        // scan for the ')' at the RELATIVE offset from the current '('
+        int i = 2;
+        while (pos + i < tokens.size()) {
+            TokenType t = tokens.get(pos + i).type();
+            if (t == TokenType.RPAREN) {
+                // a cast's operand must START right after the ')': a call's
+                // argument list is followed by ; ) , operators or EOF
+                TokenType after = pos + i + 1 < tokens.size()
+                        ? tokens.get(pos + i + 1).type() : TokenType.EOF;
+                return startsUnaryExpression(after);
+            }
+            if (t == TokenType.DOT && afterParen == TokenType.IDENTIFIER) {
+                i += 2; // qualified name component
+                continue;
+            }
+            return false; // anything else: parenthesised expression
+        }
+        return false;
+    }
+
+    /** True when the token can begin the operand of a cast. */
+    private boolean startsUnaryExpression(TokenType t) {
+        return t == TokenType.IDENTIFIER || t == TokenType.VAR || t == TokenType.RECORD
+                || t == TokenType.YIELD || t == TokenType.SEALED || t == TokenType.PERMITS
+                || t == TokenType.STRING_LITERAL || t == TokenType.CHAR_LITERAL
+                || t == TokenType.INT_LITERAL || t == TokenType.LONG_LITERAL
+                || t == TokenType.FLOAT_LITERAL || t == TokenType.DOUBLE_LITERAL
+                || t == TokenType.TRUE || t == TokenType.FALSE || t == TokenType.NULL
+                || t == TokenType.LPAREN || t == TokenType.NEW || t == TokenType.NOT
+                || t == TokenType.MINUS || t == TokenType.PLUS || t == TokenType.BIT_NOT
+                || t == TokenType.INCR || t == TokenType.DECR || t == TokenType.SWITCH;
+    }
+
+    /** Name invoked by a call on the given postfix primary. */
+    private String calleeNameOf(Expression primary) {
+        if (primary instanceof FieldAccessExpression fa) {
+            return fa.name();
+        }
+        return null;
+    }
+
+    /** Receiver of a chained call (the FieldAccess receiver). */
+    private Expression receiverOf(Expression primary) {
+        if (primary instanceof FieldAccessExpression fa) {
+            return fa.receiver();
+        }
+        return null;
+    }
+
+    /** Source name of a primitive type keyword (void included). */
+    private String primitiveNameOf(TokenType t) {
+        return switch (t) {
+            case INT -> "int";
+            case LONG -> "long";
+            case FLOAT -> "float";
+            case DOUBLE -> "double";
+            case BOOLEAN -> "boolean";
+            case BYTE -> "byte";
+            case SHORT -> "short";
+            case CHAR -> "char";
+            case VOID -> "void";
+            default -> throw new IllegalArgumentException("not a primitive: " + t);
+        };
+    }
+
     private boolean isTypeStart(TokenType t) {
         return t == TokenType.IDENTIFIER || t == TokenType.VAR || t == TokenType.RECORD
                 || t == TokenType.YIELD || t == TokenType.SEALED || t == TokenType.PERMITS
@@ -1059,6 +1165,15 @@ public final class Parser {
     }
 
     private Expression parseUnary() {
+        // cast expression at the start: ( type ) unary
+        if (peek() == TokenType.LPAREN && isCastTypeAhead()) {
+            SourcePosition castPos = current().position();
+            take(); // (
+            TypeReference castType = parseTypeReference();
+            expect(TokenType.RPAREN);
+            Expression operand = parseUnary();
+            return new io.jocompiler.frontend.ast.expr.CastExpression(castPos, castType, operand);
+        }
         switch (peek()) {
             case PLUS: {
                 take();
@@ -1112,13 +1227,37 @@ public final class Parser {
                     continue;
                 }
                 case LPAREN: {
-                    // unqualified method call on implicit this (M1: rejected by semantics for now)
+                    // cast expression: ( type ) unary — only when the
+                    // primary so far is not a name (a name followed by '('
+                    // is a method call, not a cast)
+                    boolean primaryIsName = primary instanceof IdentifierExpression
+                            || primary instanceof FieldAccessExpression
+                            || primary instanceof MethodInvocationExpression;
+                    if (!primaryIsName && isCastTypeAhead()) {
+                        SourcePosition castPos = current().position();
+                        take(); // (
+                        TypeReference castType = parseTypeReference();
+                        expect(TokenType.RPAREN);
+                        Expression operand = parseUnary();
+                        primary = new io.jocompiler.frontend.ast.expr.CastExpression(
+                                castPos, castType, operand);
+                        continue;
+                    }
+                    // call on the current primary: qualified
+                    // (field access / method chain) or unqualified
                     List<Expression> arguments = parseArguments();
                     if (primary instanceof IdentifierExpression id) {
                         primary = new MethodInvocationExpression(primary.position(), null, id.name(), arguments);
                     } else {
-                        error(DiagnosticCode.PARSE_UNEXPECTED_TOKEN,
-                                "unexpected call target", current());
+                        // chained call: receiver is the primary itself
+                        String invoked = calleeNameOf(primary);
+                        if (invoked != null) {
+                            primary = new MethodInvocationExpression(primary.position(),
+                                    receiverOf(primary), invoked, arguments);
+                        } else {
+                            error(DiagnosticCode.PARSE_UNEXPECTED_TOKEN,
+                                    "unexpected call target", current());
+                        }
                     }
                     continue;
                 }

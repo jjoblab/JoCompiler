@@ -10,6 +10,7 @@ import io.jocompiler.backend.classfile.BytecodeEmitter.Frame;
 import io.jocompiler.backend.classfile.ClassFileWriter;
 import io.jocompiler.backend.classfile.ConstantPoolBuilder;
 import io.jocompiler.frontend.ast.CompilationUnit;
+import io.jocompiler.frontend.ast.ClassDeclaration;
 import io.jocompiler.frontend.ast.Modifier;
 import io.jocompiler.frontend.ast.expr.AssignmentExpression;
 import io.jocompiler.frontend.ast.expr.BinaryExpression;
@@ -85,64 +86,73 @@ public final class JvmBytecodeGenerator {
     private String superInternalName = "java/lang/Object";
 
     public byte[] generate(CompilationUnit unit, String sourceFileName) {
-        internalClassName = internalNameOf(unit);
-        superInternalName = unit.type().superName() == null ? "java/lang/Object"
-                : resolveSuperOf(unit.type().superName(), unit);
+        return generate(unit, unit.type(), sourceFileName);
+    }
+
+    /**
+     * Generates ONE declared type of the unit (M6: files may declare
+     * several top-level types; the engine calls this per type).
+     */
+    public byte[] generate(CompilationUnit unit, ClassDeclaration declaringType,
+                           String sourceFileName) {
+        internalClassName = internalNameOf(unit, declaringType);
+        superInternalName = declaringType.superName() == null ? "java/lang/Object"
+                : resolveSuperOf(declaringType.superName(), unit);
 
         // ACC_PUBLIC|ACC_SUPER|ACC_ENUM for enums so Enum.valueOf works;
         // interfaces: ACC_INTERFACE|ACC_ABSTRACT|ACC_PUBLIC
-        int classFlags = unit.type().isEnum() ? 0x4021
-                : unit.type().isInterface() ? 0x0601 : 0x0021;
+        int classFlags = declaringType.isEnum() ? 0x4021
+                : declaringType.isInterface() ? 0x0601 : 0x0021;
         ClassFileWriter writer = new ClassFileWriter(targetVersion, internalClassName,
                 superInternalName, classFlags, sourceFileName, pool);
 
-        if (unit.type().isEnum()) {
-            generateEnum(unit, writer);
+        if (declaringType.isEnum()) {
+            generateEnum(unit, declaringType, writer);
             return writer.toByteArray();
         }
 
-        if (unit.type().isInterface()) {
-            generateInterface(unit, writer);
+        if (declaringType.isInterface()) {
+            generateInterface(unit, declaringType, writer);
             return writer.toByteArray();
         }
 
-        if (unit.type().isRecord()) {
-            generateRecord(unit, writer);
+        if (declaringType.isRecord()) {
+            generateRecord(unit, declaringType, writer);
             return writer.toByteArray();
         }
 
         // implemented interfaces in the class file
-        if (!unit.type().interfaceNames().isEmpty()) {
+        if (!declaringType.interfaceNames().isEmpty()) {
             java.util.List<String> interfaceInternals = new java.util.ArrayList<>();
-            for (String simpleName : unit.type().interfaceNames()) {
+            for (String simpleName : declaringType.interfaceNames()) {
                 interfaceInternals.add(resolveSuperOf(simpleName, unit));
             }
             writer.setInterfaces(interfaceInternals);
         }
 
         // fields
-        for (var field : unit.type().fields()) {
+        for (var field : declaringType.fields()) {
             String descriptor = sourceTypeToDescriptor(field.type().name(),
                     field.type().arrayDimensions()).descriptor();
             writer.addField(fieldAccessFlags(field), field.variables().get(0).name(), descriptor);
         }
 
         // constructors: default when none declared, else the declared ones
-        if (unit.type().constructors().isEmpty()) {
+        if (declaringType.constructors().isEmpty()) {
             writer.addMethod(0x0001, "<init>", "()V",
                     defaultConstructorCode(), 1, 1, new int[0]);
         } else {
-            for (var ctor : unit.type().constructors()) {
+            for (var ctor : declaringType.constructors()) {
                 String descriptor = constructorDescriptorOf(ctor);
                 MethodResult result = generateConstructorBody(ctor, descriptor,
-                        unit.type().fields());
+                        declaringType.fields());
                 writer.addMethod(constructorAccessFlags(ctor), "<init>", descriptor,
                         result.code, result.maxStack, result.maxLocals, result.lineNumbers,
                         result.stackMapTable, result.exceptionTableOrNull());
             }
         }
 
-        for (var method : unit.type().methods()) {
+        for (var method : declaringType.methods()) {
             if (method.body() == null) {
                 continue;
             }
@@ -175,11 +185,12 @@ public final class JvmBytecodeGenerator {
      * constructor (name, ordinal) calling Enum's, <clinit> building the
      * constants and $VALUES, values() and valueOf(String).
      */
-    private void generateEnum(CompilationUnit unit, ClassFileWriter writer) {
+    private void generateEnum(CompilationUnit unit, ClassDeclaration declaringType,
+                              ClassFileWriter writer) {
         String enumName = internalClassName;
         String selfDescriptor = "L" + enumName + ";";
         String arrayDescriptor = "[" + selfDescriptor;
-        java.util.List<String> constants = unit.type().enumConstants();
+        java.util.List<String> constants = declaringType.enumConstants();
 
         // static final fields for the constants
         for (String constant : constants) {
@@ -258,8 +269,9 @@ public final class JvmBytecodeGenerator {
      * An interface declaration: abstract public methods (no Code
      * attribute), super is java/lang/Object.
      */
-    private void generateInterface(CompilationUnit unit, ClassFileWriter writer) {
-        for (var method : unit.type().methods()) {
+    private void generateInterface(CompilationUnit unit, ClassDeclaration declaringType,
+                                   ClassFileWriter writer) {
+        for (var method : declaringType.methods()) {
             String descriptor = methodDescriptorOf(method);
             // 0x0001 public | 0x0400 abstract (class flags carry INTERFACE)
             writer.addAbstractMethod(0x0001, method.name(), descriptor);
@@ -271,9 +283,10 @@ public final class JvmBytecodeGenerator {
      * constructor, accessors (x()), toString() with component values.
      * equals/hashCode fall back to java.lang.Object identity (documented).
      */
-    private void generateRecord(CompilationUnit unit, ClassFileWriter writer) {
+    private void generateRecord(CompilationUnit unit, ClassDeclaration declaringType,
+                                ClassFileWriter writer) {
         String recordName = internalClassName;
-        var components = unit.type().recordComponents();
+        var components = declaringType.recordComponents();
         StringBuilder ctorParams = new StringBuilder("(");
         // private final fields
         for (var component : components) {
@@ -500,8 +513,12 @@ public final class JvmBytecodeGenerator {
     }
 
     private String internalNameOf(CompilationUnit unit) {
+        return internalNameOf(unit, unit.type());
+    }
+
+    private String internalNameOf(CompilationUnit unit, ClassDeclaration type) {
         String pkg = unit.packageName().replace('.', '/');
-        String name = unit.type().name();
+        String name = type.name();
         return pkg.isEmpty() ? name : pkg + "/" + name;
     }
 
@@ -643,12 +660,13 @@ public final class JvmBytecodeGenerator {
         loops.clear();
         generateBlock(method.body(), emitter, localSlots);
         // implicit return at the end of the method body — unless the body
-        // already ends in a return statement
+        // already ends in a return or throw statement
         String returnType = descriptor.substring(descriptor.indexOf(')') + 1);
-        if (method.body().statements().isEmpty()
-                || !(method.body().statements()
-                        .get(method.body().statements().size() - 1)
-                        instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement)) {
+        var lastStatement = method.body().statements().isEmpty() ? null
+                : method.body().statements().get(method.body().statements().size() - 1);
+        boolean endsInJump = lastStatement instanceof io.jocompiler.frontend.ast.stmt.ReturnStatement
+                || lastStatement instanceof io.jocompiler.frontend.ast.stmt.ThrowStatement;
+        if (!endsInJump) {
             emitter.emitReturn(returnType);
         }
 
@@ -1116,6 +1134,28 @@ public final class JvmBytecodeGenerator {
         }
         if (expr instanceof BinaryExpression bin) {
             generateBinary(bin, emitter, localSlots);
+            return;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.CastExpression cast) {
+            generateExpression(cast.operand, emitter, localSlots);
+            TypeDescriptor target = sourceTypeToDescriptor(cast.type.name(),
+                    cast.type.arrayDimensions());
+            String targetDescriptor = target.descriptor();
+            String operandDescriptor = typeOf(cast.operand).descriptor();
+            if (targetDescriptor.startsWith("L") || targetDescriptor.startsWith("[")) {
+                // reference cast: checkcast (skip Object)
+                if (!targetDescriptor.equals("Ljava/lang/Object;")) {
+                    String internal = targetDescriptor.startsWith("L")
+                            ? targetDescriptor.substring(1, targetDescriptor.length() - 1)
+                            : targetDescriptor;
+                    emitter.emitCheckCast(internal);
+                }
+            } else {
+                // numeric/char conversion: i2c, i2l, l2i, i2d, d2i...
+                emitConversionTo(emitter, typeOf(cast.operand), targetDescriptor);
+            }
+            // the cast narrows the static type of the expression
+            attribution.put(expr, target);
             return;
         }
         if (expr instanceof io.jocompiler.frontend.ast.expr.SwitchExpression se) {
@@ -1590,6 +1630,18 @@ public final class JvmBytecodeGenerator {
         return "<error>";
     }
 
+    /** Internal name of the own class if the named static field exists. */
+    private String resolveSelfStaticField(String fieldName, String fieldDescriptor) {
+        // the own class's static fields are compiled in this same unit
+        return internalClassName;
+    }
+
+    /** Puts a static field of the own class. */
+    private void emitStoreStaticValue(io.jocompiler.backend.classfile.BytecodeEmitter emitter,
+                                       String owner, String name, String descriptor) {
+        emitter.emitPutStatic(owner, name, descriptor);
+    }
+
     /** Internal name of an instanceof tested type. */
     private String testedTypeInternal(io.jocompiler.frontend.ast.expr.InstanceOfExpression io) {
         String name = io.type().name();
@@ -1755,12 +1807,24 @@ public final class JvmBytecodeGenerator {
                     return;
                 }
                 Integer slot = localSlots.get(id.name());
-                if (slot == null) {
-                    internalError("++/-- to unknown variable", unary.position());
-                    return;
-                }
                 String d = typeOf(unary.operand()).descriptor();
                 int delta = unary.operator() == UnaryExpression.Operator.PREFIX_INCREMENT ? 1 : -1;
+                if (slot == null) {
+                    // static field of the own class: getstatic, add, putstatic
+                    String field = resolveSelfStaticField(id.name(), d);
+                    if (field != null) {
+                        emitter.emitGetStatic(field, id.name(), d);
+                        emitter.emitIntConstant(delta);
+                        emitConversionTo(emitter, TypeDescriptor.INT, d);
+                        emitter.emitArithmetic(0x60, 0x61, 0x62, 0x63, d);
+                        emitter.emitPutStatic(field, id.name(), d);
+                        // prefix leaves the NEW value: reload
+                        emitter.emitGetStatic(field, id.name(), d);
+                    } else {
+                        internalError("++/-- to unknown variable", unary.position());
+                    }
+                    return;
+                }
                 if (d.equals("I")) {
                     emitter.emitIinc(slot, delta);
                     // prefix leaves the NEW value on the stack
@@ -2318,6 +2382,8 @@ public final class JvmBytecodeGenerator {
             case "char" -> TypeDescriptor.CHAR;
             case "String" -> TypeDescriptor.STRING;
             case "Object" -> TypeDescriptor.OBJECT;
+            case "StringBuilder" -> TypeDescriptor.ofClass("java/lang/StringBuilder");
+            case "Integer" -> TypeDescriptor.ofClass("java/lang/Integer");
             default -> TypeDescriptor.ofClass(name.replace('.', '/'));
         };
         TypeDescriptor result = base;

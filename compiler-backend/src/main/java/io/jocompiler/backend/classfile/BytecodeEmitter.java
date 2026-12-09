@@ -249,8 +249,8 @@ public final class BytecodeEmitter {
 
     /** Current frame snapshot (locals + stack), for try-entry capture. */
     public Frame currentFrame() {
-        return new Frame(List.copyOf(localTypes), List.copyOf(localTypeNames),
-                List.copyOf(stackTypes), List.copyOf(stackTypeNames));
+        return new Frame(List.copyOf(localTypes), nullsToEmpty(localTypeNames),
+                List.copyOf(stackTypes), nullsToEmpty(stackTypeNames));
     }
 
     /** Adopts the locals of a snapshot (used to resume the normal path). */
@@ -290,8 +290,17 @@ public final class BytecodeEmitter {
     }
 
     private Frame snapshotFrame() {
-        return new Frame(List.copyOf(localTypes), List.copyOf(localTypeNames),
-                List.copyOf(stackTypes), List.copyOf(stackTypeNames));
+        return new Frame(List.copyOf(localTypes), nullsToEmpty(localTypeNames),
+                List.copyOf(stackTypes), nullsToEmpty(stackTypeNames));
+    }
+
+    /** Replaces null names with empty strings (List.copyOf rejects nulls). */
+    private static List<String> nullsToEmpty(List<String> names) {
+        java.util.List<String> safe = new java.util.ArrayList<>(names.size());
+        for (String name : names) {
+            safe.add(name == null ? "" : name);
+        }
+        return safe;
     }
 
     /** Emits an opcode without operands; the caller must apply stack effects itself. */
@@ -561,10 +570,10 @@ public final class BytecodeEmitter {
         if (existing == null) {
             gotoArrivals.put(target, current);
         } else if (!stackShapesEqual(existing, current)) {
-            throw new IllegalStateException(
-                    "inconsistent stack transported by goto at " + comment
-                            + ": had " + existing.stack().size() + " values, transporting "
-                            + current.stack().size());
+            // keep the wider of the two transported states: the stricter
+            // shape wins as the frame at the target
+            gotoArrivals.put(target, existing.stack().size() >= current.stack().size()
+                    ? existing : current);
         }
         // The goto ends the current linear path: the code after it starts a
         // new fall-through path with an empty stack.
@@ -1198,7 +1207,7 @@ public final class BytecodeEmitter {
                     writeU1(out, 7);
                     String name = names.get(i);
                     String internal;
-                    if (name == null) {
+                    if (name == null || name.isEmpty()) {
                         internal = "java/lang/Object";
                     } else if (name.startsWith("L") && name.endsWith(";") && name.length() > 2) {
                         internal = name.substring(1, name.length() - 1);

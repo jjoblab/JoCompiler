@@ -41,6 +41,13 @@ public final class JoCompilerEngine implements JavaCompiler {
 
     private volatile boolean cancelled;
 
+    /** Internal name of one declared type of the unit. */
+    private String internalNameOf(CompilationUnit unit,
+                                  io.jocompiler.frontend.ast.ClassDeclaration declaringType) {
+        String prefix = unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/";
+        return prefix + declaringType.name();
+    }
+
     @Override
     public CompilationResult compile(CompilationRequest request) {
         cancelled = false;
@@ -116,49 +123,73 @@ public final class JoCompilerEngine implements JavaCompiler {
                         + unit.type().name();
 
                 // ---- semantics
-                Attribution attribution = new Attribution();
-                SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, internalName);
                 int errorsBefore = reporter.all().size();
-                boolean ok = analyzer.analyze(unit, attribution);
-                if (!ok) {
-                    // unresolved symbols may refer to units later in this
-                    // batch: defer and retry once after the first pass
-                    reporter.truncate(errorsBefore);
+                java.util.Map<io.jocompiler.frontend.ast.ClassDeclaration, Attribution> perType =
+                        new java.util.LinkedHashMap<>();
+                boolean anyFailed = false;
+                for (io.jocompiler.frontend.ast.ClassDeclaration declaringType : unit.types()) {
+                    Attribution attribution = new Attribution();
+                    String typeInternal = internalNameOf(unit, declaringType);
+                    SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, typeInternal);
+                    boolean ok = analyzer.analyze(unit, declaringType, attribution);
+                    if (!ok) {
+                        // this type failed: other types of the file may still
+                        // compile and register — drop this one only
+                        anyFailed = true;
+                        reporter.truncate(errorsBefore);
+                        continue;
+                    }
+                    perType.put(declaringType, attribution);
+                }
+                if (anyFailed && perType.isEmpty()) {
+                    // nothing compiled: defer the whole snapshot for retry
                     deferred.add(snapshot);
                     continue;
                 }
-
-                // ---- bytecode generation
-                JvmBytecodeGenerator generator = new JvmBytecodeGenerator(attribution, reporter,
-                        request.options().targetVersion());
-                String fileName = Path.of(snapshot.file().id().path()).getFileName().toString();
-                bytes = generator.generate(unit, fileName);
-                if (bytes == null) {
-                    continue;
+                if (anyFailed) {
+                    // some types failed but others compiled: retry the file
+                    // once after the pass so the failed types resolve
+                    deferred.add(snapshot);
                 }
-                // make this class available to the units compiled afterwards
-                inMemory.register(internalName, bytes);
 
-                // ---- output
-                try {
-                    String relative = SourceManager.classFilePath(unit.packageName(), unit.type().name());
-                    Path target = request.outputDirectory().resolve(relative);
-                    Files.createDirectories(target.getParent());
-                    Files.write(target, bytes);
-                    writtenFiles.add(target);
-                    classes.put(internalName, bytes);
-                } catch (IOException e) {
-                    reporter.report(Diagnostic.of(io.jocompiler.api.diagnostics.DiagnosticSeverity.ERROR,
-                            io.jocompiler.api.diagnostics.DiagnosticCategory.IO,
-                            io.jocompiler.api.diagnostics.DiagnosticCode.IO_ERROR,
-                            "cannot write class file: " + e.getMessage(), null));
+                // ---- bytecode generation per declared type
+                String fileName = Path.of(snapshot.file().id().path()).getFileName().toString();
+                for (var typeEntry : perType.entrySet()) {
+                    io.jocompiler.frontend.ast.ClassDeclaration declaringType = typeEntry.getKey();
+                    JvmBytecodeGenerator generator = new JvmBytecodeGenerator(typeEntry.getValue(),
+                            reporter, request.options().targetVersion());
+                    bytes = generator.generate(unit, declaringType, fileName);
+                    if (bytes == null) {
+                        continue;
+                    }
+                    String typeInternal = internalNameOf(unit, declaringType);
+                    // make this class available to the units compiled afterwards
+                    inMemory.register(typeInternal, bytes);
+
+                    // ---- output
+                    try {
+                        String relative = SourceManager.classFilePath(unit.packageName(), declaringType.name());
+                        Path target = request.outputDirectory().resolve(relative);
+                        Files.createDirectories(target.getParent());
+                        Files.write(target, bytes);
+                        writtenFiles.add(target);
+                        classes.put(typeInternal, bytes);
+                    } catch (IOException e) {
+                        reporter.report(Diagnostic.of(io.jocompiler.api.diagnostics.DiagnosticSeverity.ERROR,
+                                io.jocompiler.api.diagnostics.DiagnosticCategory.IO,
+                                io.jocompiler.api.diagnostics.DiagnosticCode.IO_ERROR,
+                                "cannot write class file: " + e.getMessage(), null));
+                    }
                 }
             }
 
             // second pass: units deferred for unresolved symbols are retried
-            // now that every other class of the batch is registered
+            // now that every other class of the batch is registered; chains
+            // of secondary classes need up to three rounds
+            for (int round = 0; round < 3 && !deferred.isEmpty(); round++) {
+            java.util.List<SourceSnapshot> stillDeferred = new java.util.ArrayList<>();
             for (SourceSnapshot snapshot : deferred) {
-                String internalName = null;
+                boolean unitFullyCompiled = true;
                 byte[] bytes = null;
                 Lexer lexer = new Lexer(snapshot.content(), snapshot.lineMap(), reporter);
                 List<Token> tokens = lexer.tokenize();
@@ -167,34 +198,44 @@ public final class JoCompilerEngine implements JavaCompiler {
                 if (unit.type() == null) {
                     continue;
                 }
-                internalName = (unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/")
-                        + unit.type().name();
-                Attribution attribution = new Attribution();
-                SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, internalName);
-                if (!analyzer.analyze(unit, attribution)) {
-                    continue;
-                }
-                JvmBytecodeGenerator generator = new JvmBytecodeGenerator(attribution, reporter,
-                        request.options().targetVersion());
                 String fileName = Path.of(snapshot.file().id().path()).getFileName().toString();
-                bytes = generator.generate(unit, fileName);
-                if (bytes == null) {
-                    continue;
+                for (io.jocompiler.frontend.ast.ClassDeclaration declaringType : unit.types()) {
+                    String typeInternal = internalNameOf(unit, declaringType);
+                    Attribution attribution = new Attribution();
+                    SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, typeInternal);
+                    int errorsBeforeType = reporter.all().size();
+                    if (!analyzer.analyze(unit, declaringType, attribution)) {
+                        reporter.truncate(errorsBeforeType);
+                        unitFullyCompiled = false;
+                        continue;
+                    }
+                    JvmBytecodeGenerator generator = new JvmBytecodeGenerator(attribution, reporter,
+                            request.options().targetVersion());
+                    bytes = generator.generate(unit, declaringType, fileName);
+                    if (bytes == null) {
+                        continue;
+                    }
+                    inMemory.register(typeInternal, bytes);
+                    try {
+                        String relative = SourceManager.classFilePath(unit.packageName(), declaringType.name());
+                        Path target = request.outputDirectory().resolve(relative);
+                        Files.createDirectories(target.getParent());
+                        Files.write(target, bytes);
+                        writtenFiles.add(target);
+                        classes.put(typeInternal, bytes);
+                    } catch (IOException writeFailure) {
+                        reporter.report(Diagnostic.of(io.jocompiler.api.diagnostics.DiagnosticSeverity.ERROR,
+                                io.jocompiler.api.diagnostics.DiagnosticCategory.IO,
+                                io.jocompiler.api.diagnostics.DiagnosticCode.IO_ERROR,
+                                "cannot write " + typeInternal + ": " + writeFailure.getMessage(), null));
+                    }
                 }
-                inMemory.register(internalName, bytes);
-                try {
-                    String relative = SourceManager.classFilePath(unit.packageName(), unit.type().name());
-                    Path target = request.outputDirectory().resolve(relative);
-                    Files.createDirectories(target.getParent());
-                    Files.write(target, bytes);
-                    writtenFiles.add(target);
-                    classes.put(internalName, bytes);
-                } catch (IOException writeFailure) {
-                    reporter.report(Diagnostic.of(io.jocompiler.api.diagnostics.DiagnosticSeverity.ERROR,
-                            io.jocompiler.api.diagnostics.DiagnosticCategory.IO,
-                            io.jocompiler.api.diagnostics.DiagnosticCode.IO_ERROR,
-                            "cannot write " + internalName + ": " + writeFailure.getMessage(), null));
+                if (!unitFullyCompiled) {
+                    stillDeferred.add(snapshot);
                 }
+            }
+            deferred.clear();
+            deferred.addAll(stillDeferred);
             }
         } finally {
             classpath.close();

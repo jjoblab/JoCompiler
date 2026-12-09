@@ -85,17 +85,24 @@ public final class SemanticAnalyzer {
      * semantic errors were reported.
      */
     public boolean analyze(CompilationUnit unit, Attribution attribution) {
-        if (unit.type() == null) {
+        return analyze(unit, unit.type(), attribution);
+    }
+
+    /** Analyzes ONE declared type of the unit (M6 multi-type files). */
+    public boolean analyze(CompilationUnit unit,
+                           io.jocompiler.frontend.ast.ClassDeclaration declaringType,
+                           Attribution attribution) {
+        if (declaringType == null) {
             return false; // parse already failed
         }
         String internalName = (unit.packageName().isEmpty() ? "" : unit.packageName().replace('.', '/') + "/")
-                + unit.type().name();
-        this.symbols = new ClassSymbolTable(unit.type(), internalName, classpath);
+                + declaringType.name();
+        this.symbols = new ClassSymbolTable(declaringType, internalName, classpath);
         boolean ok = true;
         // field initializers (instance and static): attribute them once in a
         // neutral context so the generator has their types
         isStaticMethod = false;
-        for (var field : unit.type().fields()) {
+        for (var field : declaringType.fields()) {
             for (var v : field.variables()) {
                 if (v.initializer() != null) {
                     Scope initScope = new Scope(null);
@@ -105,7 +112,7 @@ public final class SemanticAnalyzer {
         }
         // constructors: analyse bodies; the first statement may be an
         // explicit this(...)/super(...) call, analysed as an expression
-        for (var ctor : unit.type().constructors()) {
+        for (var ctor : declaringType.constructors()) {
             isStaticMethod = false;
             inConstructorBody = true;
             nextLocalSlot = 1; // slot 0 = this
@@ -125,7 +132,7 @@ public final class SemanticAnalyzer {
             ok &= analyzeBlock(ctor.body(), scope, attribution);
             inConstructorBody = false;
         }
-        for (var method : unit.type().methods()) {
+        for (var method : declaringType.methods()) {
             if (method.body() == null) {
                 continue;
             }
@@ -581,6 +588,15 @@ public final class SemanticAnalyzer {
                 return false;
             }
             return true;
+        }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.CastExpression cast) {
+            boolean ok = analyzeExpression(cast.operand, scope, attribution);
+            TypeDescriptor targetType = sourceTypeToDescriptor(
+                    cast.type.name(), cast.type.arrayDimensions());
+            if (ok) {
+                attribution.put(expr, targetType);
+            }
+            return ok;
         }
         if (expr instanceof io.jocompiler.frontend.ast.expr.SwitchExpression se) {
             // switch expression: analyze the selector and every result;
@@ -1757,6 +1773,8 @@ public final class SemanticAnalyzer {
             case "char" -> TypeDescriptor.CHAR;
             case "String" -> TypeDescriptor.STRING;
             case "Object" -> TypeDescriptor.OBJECT;
+            case "StringBuilder" -> TypeDescriptor.ofClass("java/lang/StringBuilder");
+            case "Integer" -> TypeDescriptor.ofClass("java/lang/Integer");
             default -> TypeDescriptor.ofClass(name.replace('.', '/'));
         };
         TypeDescriptor result = base;
