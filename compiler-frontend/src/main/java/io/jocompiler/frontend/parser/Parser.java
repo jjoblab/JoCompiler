@@ -57,6 +57,8 @@ public final class Parser {
 
     private final List<Token> tokens;
     private final LineMap lineMap;
+    /** Imports collected while parsing the unit header. */
+    private java.util.List<String> unitImports = java.util.List.of();
     private final DiagnosticReporter diagnostics;
     private int pos;
 
@@ -82,19 +84,23 @@ public final class Parser {
             packageName = parseQualifiedName();
             expect(TokenType.SEMICOLON);
         }
-        // imports: parsed and ignored beyond validation (single-type imports only in M1)
+        // imports: collected for name resolution (single-type and on-demand)
+        java.util.List<String> importNames = new java.util.ArrayList<>();
         while (peek() == TokenType.IMPORT) {
             take();
             if (peek() == TokenType.STATIC) {
                 take();
             }
-            parseQualifiedName();
+            String importName = parseQualifiedName();
             if (peek() == TokenType.DOT && peek(1) == TokenType.STAR) {
                 take();
                 take();
+                importName = importName + ".*";
             }
             expect(TokenType.SEMICOLON);
+            importNames.add(importName);
         }
+        this.unitImports = importNames;
         if (peek() == TokenType.EOF) {
             error(DiagnosticCode.PARSE_UNEXPECTED_TOKEN, "expected a type declaration", current());
             return new CompilationUnit(lineMap.positionOf(0), packageName, null);
@@ -129,7 +135,7 @@ public final class Parser {
         }
         ClassDeclaration primary = types.isEmpty() ? null : types.get(0);
         return new CompilationUnit(primary == null ? lineMap.positionOf(0) : primary.position(),
-                packageName, primary, types);
+                packageName, primary, types, unitImports);
     }
 
     // ==================================================================

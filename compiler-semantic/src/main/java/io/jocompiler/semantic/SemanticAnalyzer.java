@@ -89,9 +89,13 @@ public final class SemanticAnalyzer {
     }
 
     /** Analyzes ONE declared type of the unit (M6 multi-type files). */
+    /** Unit under analysis: its imports take part in name resolution. */
+    private CompilationUnit currentUnit;
+
     public boolean analyze(CompilationUnit unit,
                            io.jocompiler.frontend.ast.ClassDeclaration declaringType,
                            Attribution attribution) {
+        this.currentUnit = unit;
         if (declaringType == null) {
             return false; // parse already failed
         }
@@ -487,6 +491,22 @@ public final class SemanticAnalyzer {
             ClassMetadata own = lookup(id.name());
             if (own != null) {
                 attribution.put(id, TypeDescriptor.ofClass(id.name()));
+                return true;
+            }
+            // 4b) a static field of a class of this unit or the batch
+            //     reachable through the unit's own types (unqualified enum
+            //     constants like RED resolve against the enum class)
+            java.util.List<io.jocompiler.frontend.ast.ClassDeclaration> unitTypes =
+                    currentUnit != null ? currentUnit.types()
+                            : java.util.List.<io.jocompiler.frontend.ast.ClassDeclaration>of();
+            for (io.jocompiler.frontend.ast.ClassDeclaration sibling : unitTypes) {
+                if (!sibling.name().equals(id.name())) {
+                    continue;
+                }
+                attribution.put(id, TypeDescriptor.ofClass(
+                        currentUnit.packageName().isEmpty()
+                                ? sibling.name()
+                                : currentUnit.packageName().replace('.', '/') + "/" + sibling.name()));
                 return true;
             }
             // 5) class of the java.lang default import (System...)
@@ -951,6 +971,15 @@ public final class SemanticAnalyzer {
 
     /** Class-name resolution: the class under compilation, then same
      * package, then java.lang, then qualified names. */
+    /** True when the owner class shares this unit's package (package-private access). */
+    private boolean samePackage(String ownerInternal) {
+        String self = symbols.internalName();
+        String selfPkg = self.contains("/") ? self.substring(0, self.lastIndexOf('/') + 1) : "";
+        String ownerPkg = ownerInternal != null && ownerInternal.contains("/")
+                ? ownerInternal.substring(0, ownerInternal.lastIndexOf('/') + 1) : "";
+        return selfPkg.equals(ownerPkg);
+    }
+
     private String resolveClassName(String typeName) {
         // the class currently being compiled first
         String simpleSelf = symbols.internalName()
@@ -964,6 +993,20 @@ public final class SemanticAnalyzer {
         if (pkg.isEmpty() ? classpathLookup(typeName) != null
                 : classpathLookup(pkg + typeName) != null) {
             return pkg.isEmpty() ? typeName : pkg + typeName;
+        }
+        // single-type imports: the imported name may match the simple name
+        if (currentUnit != null && currentUnit.imports() != null) {
+            for (String importName : currentUnit.imports()) {
+                if (importName.endsWith(".*")) {
+                    // on-demand import: try the package prefix
+                    String candidate = importName.substring(0, importName.length() - 1) + typeName;
+                    if (classpathLookup(candidate) != null) {
+                        return candidate;
+                    }
+                } else if (importName.endsWith("." + typeName)) {
+                    return importName.replace('.', '/');
+                }
+            }
         }
         if (classpathLookup("java/lang/" + typeName) != null) {
             return "java/lang/" + typeName;
@@ -1205,6 +1248,19 @@ public final class SemanticAnalyzer {
         if (!leftOk || !rightOk || left == null || right == null) {
             return false;
         }
+        // numeric operators unbox wrapper operands (Integer + int works);
+        // the operand keeps its wrapper type (the backend inserts
+        // intValue()) but the arithmetic promotes the unboxed primitives
+        String leftUnboxed = unboxedPrimitive(left.descriptor());
+        if (leftUnboxed != null) {
+            left = TypeDescriptor.ofPrimitiveDescriptor(leftUnboxed);
+            attribution.put("unbox:" + System.identityHashCode(bin.left()), left);
+        }
+        String rightUnboxed = unboxedPrimitive(right.descriptor());
+        if (rightUnboxed != null) {
+            right = TypeDescriptor.ofPrimitiveDescriptor(rightUnboxed);
+            attribution.put("unbox:" + System.identityHashCode(bin.right()), right);
+        }
         switch (bin.operator()) {
             case PLUS -> {
                 if (isStringType(left) || isStringType(right)) {
@@ -1357,6 +1413,40 @@ public final class SemanticAnalyzer {
      * Widening primitive conversion and reference assignability (identical
      * descriptors for M2; subtyping arrives with the inheritance milestone).
      */
+    /** Wrapper class of a primitive descriptor, null when not a wrapper. */
+    private String wrapperOfPrimitive(String primitive) {
+        return switch (primitive) {
+            case "B" -> "java/lang/Byte";
+            case "S" -> "java/lang/Short";
+            case "I" -> "java/lang/Integer";
+            case "J" -> "java/lang/Long";
+            case "F" -> "java/lang/Float";
+            case "D" -> "java/lang/Double";
+            case "C" -> "java/lang/Character";
+            case "Z" -> "java/lang/Boolean";
+            default -> null;
+        };
+    }
+
+    /** Primitive descriptor a wrapper unboxes to, null when not a wrapper. */
+    private String unboxedPrimitive(String wrapperDescriptor) {
+        if (wrapperDescriptor == null || !wrapperDescriptor.startsWith("L")) {
+            return null;
+        }
+        String internal = wrapperDescriptor.substring(1, wrapperDescriptor.length() - 1);
+        return switch (internal) {
+            case "java/lang/Byte" -> "B";
+            case "java/lang/Short" -> "S";
+            case "java/lang/Integer" -> "I";
+            case "java/lang/Long" -> "J";
+            case "java/lang/Float" -> "F";
+            case "java/lang/Double" -> "D";
+            case "java/lang/Character" -> "C";
+            case "java/lang/Boolean" -> "Z";
+            default -> null;
+        };
+    }
+
     private boolean isAssignable(TypeDescriptor target, TypeDescriptor value) {
         if (target == null || value == null) {
             return false;
@@ -1370,6 +1460,17 @@ public final class SemanticAnalyzer {
         boolean vPrimitive = v.length() == 1 && v.charAt(0) != 'L' && v.charAt(0) != '[';
         if (tPrimitive && vPrimitive) {
             return rankOf(t) >= rankOf(v);
+        }
+        // boxing: primitive value assigned to its wrapper (Integer n = 41)
+        if (!vPrimitive && tPrimitive) {
+            // unboxing: wrapper value assigned to a compatible primitive
+            // (int m = num): the wrapper must unbox to a widening-compatible
+            String unboxed = unboxedPrimitive(v);
+            return unboxed != null && rankOf(t) >= rankOf(unboxed);
+        }
+        if (vPrimitive && !tPrimitive) {
+            String wrapper = wrapperOfPrimitive(v);
+            return wrapper != null && ("L" + wrapper + ";").equals(t);
         }
         // reference assignability: identical, or value's class is a subtype
         // of target's class — walks the classpath hierarchy including
@@ -1472,7 +1573,7 @@ public final class SemanticAnalyzer {
                     "no field '" + fa.name() + "' in " + owner, fa.position());
             return false;
         }
-        if (!field.isPublic() && !owner.equals(classInternalName)) {
+        if (!field.isPublic() && !owner.equals(classInternalName) && !samePackage(owner)) {
             error(DiagnosticCode.SEM_TYPE_MISMATCH,
                     "field '" + fa.name() + "' in " + owner + " is not visible", fa.position());
             return false;
@@ -1561,7 +1662,7 @@ public final class SemanticAnalyzer {
                             + ") in " + owner, call.position());
             return false;
         }
-        if (!method.isPublic() && !owner.equals(classInternalName)) {
+        if (!method.isPublic() && !owner.equals(classInternalName) && !samePackage(owner)) {
             error(DiagnosticCode.SEM_TYPE_MISMATCH,
                     "method '" + call.name() + "' in " + owner + " is not visible", call.position());
             return false;
@@ -1775,7 +1876,14 @@ public final class SemanticAnalyzer {
             case "Object" -> TypeDescriptor.OBJECT;
             case "StringBuilder" -> TypeDescriptor.ofClass("java/lang/StringBuilder");
             case "Integer" -> TypeDescriptor.ofClass("java/lang/Integer");
-            default -> TypeDescriptor.ofClass(name.replace('.', '/'));
+            default -> {
+                // resolve the class through the unit imports and the
+                // classpath before falling back to the raw name
+                String resolved = resolveClassName(name);
+                yield resolved != null
+                        ? TypeDescriptor.ofClass(resolved)
+                        : TypeDescriptor.ofClass(name.replace('.', '/'));
+            }
         };
         TypeDescriptor result = base;
         for (int i = 0; i < dims; i++) {

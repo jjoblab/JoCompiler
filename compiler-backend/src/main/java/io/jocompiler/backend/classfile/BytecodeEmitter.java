@@ -293,6 +293,17 @@ public final class BytecodeEmitter {
         return localTypes.size() - 1;
     }
 
+    /** Drops any simulated operand-stack residue (statement boundaries). */
+    public void clearSimulationStack() {
+        stackTypes.clear();
+        stackTypeNames.clear();
+    }
+
+    /** Current instruction count (for debugging traces). */
+    public int instructionCount() {
+        return instructions.size();
+    }
+
     public void bind(Label label) {
         label.bind(instructions.size());
         Frame arrival = gotoArrivals.get(label);
@@ -308,9 +319,11 @@ public final class BytecodeEmitter {
                     : (arrival.stack().isEmpty() ? arrival : emptyStackFrame(arrival));
         }
         if (arrival != null) {
-            // a goto already jumped here: its transported stack becomes the
-            // state at the label; the fall-through must match (verified by
-            // the JVM's consistency check on our emitted frame).
+            if (Boolean.getBoolean("jo.debug.frames")) {
+                System.err.println("bind@" + instructions.size() + " arrival stack="
+                        + arrival.stack() + " goto?=" + (gotoArrivals.get(label) != null)
+                        + " branch?=" + (branchArrivals.get(label) != null));
+            }
             frames.put(label, arrival);
             // realign the linear simulation to the arrival state
             stackTypes.clear();
@@ -318,9 +331,22 @@ public final class BytecodeEmitter {
             stackTypes.addAll(arrival.stack());
             stackTypeNames.addAll(arrival.stackNames());
         } else {
+            if (Boolean.getBoolean("jo.debug.frames")) {
+                System.err.println("bind@" + instructions.size() + " snapshot stack="
+                        + stackTypes);
+            }
             frames.put(label, snapshotFrame());
         }
         frameOrder.add(label);
+    }
+
+    /** Binds a statement-level label: its runtime stack is always empty. */
+    public void bindStatement(Label label) {
+        // residue from preceding expression evaluation is simulation noise:
+        // the JVM only reaches a statement with an empty operand stack
+        stackTypes.clear();
+        stackTypeNames.clear();
+        bind(label);
     }
 
     /** Same frame with an empty operand stack (statement-level labels). */

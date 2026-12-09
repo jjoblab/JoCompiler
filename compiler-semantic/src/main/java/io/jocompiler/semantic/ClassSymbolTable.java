@@ -50,6 +50,15 @@ public final class ClassSymbolTable {
                         false));
             }
         }
+        // record components behave as private final fields of the record
+        if (declaration.recordComponents() != null) {
+            for (var component : declaration.recordComponents()) {
+                String descriptor = descriptorOf(component.type().name(),
+                        component.type().arrayDimensions());
+                fields.put(component.name(), new Member(component.name(), descriptor,
+                        false, true, false, false));
+            }
+        }
         for (MethodDeclaration method : declaration.methods()) {
             StringBuilder sb = new StringBuilder("(");
             for (var p : method.parameters()) {

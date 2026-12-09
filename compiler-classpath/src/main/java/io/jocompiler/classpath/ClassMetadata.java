@@ -51,6 +51,12 @@ public final class ClassMetadata {
         return internalName;
     }
 
+    /** Package prefix (with trailing '/') of this class, empty for default. */
+    public String packagePrefix() {
+        int slash = internalName.lastIndexOf('/');
+        return slash < 0 ? "" : internalName.substring(0, slash + 1);
+    }
+
     /** Super class internal name; null for java/lang/Object itself. */
     public String superName() {
         return superName;

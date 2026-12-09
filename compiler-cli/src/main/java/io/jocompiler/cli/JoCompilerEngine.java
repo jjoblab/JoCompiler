@@ -146,7 +146,10 @@ public final class JoCompilerEngine implements JavaCompiler {
                                             || d.message().contains("not on the classpath")
                                             || d.message().contains("no method")
                                             || d.message().contains("no constructor")
-                                            || d.message().contains("cannot find")));
+                                            || d.message().contains("cannot find")
+                                            || d.message().contains("default case")
+                                            || d.message().contains("not an enum, string or int")
+                                            || d.message().contains("selector must be")));
                         if (resolutionOnly) {
                             anyResolutionFailure = true;
                             reporter.truncate(errorsBeforeType);
@@ -230,7 +233,10 @@ public final class JoCompilerEngine implements JavaCompiler {
                                             || d.message().contains("not on the classpath")
                                             || d.message().contains("no method")
                                             || d.message().contains("no constructor")
-                                            || d.message().contains("cannot find")));
+                                            || d.message().contains("cannot find")
+                                            || d.message().contains("default case")
+                                            || d.message().contains("not an enum, string or int")
+                                            || d.message().contains("selector must be")));
                         boolean lastRound = round == 2;
                         if (resolutionOnly && !lastRound) {
                             reporter.truncate(errorsBeforeType);
