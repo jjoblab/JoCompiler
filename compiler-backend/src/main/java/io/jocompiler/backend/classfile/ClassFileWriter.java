@@ -90,11 +90,26 @@ public final class ClassFileWriter {
     public record FieldInfo(int accessFlags, String name, String descriptor) {
     }
 
+    /** Internal names of the implemented interfaces. */
+    private final List<String> interfacesList = new ArrayList<>();
+
+    /** Declares the interfaces implemented by this class. */
+    public void setInterfaces(List<String> interfaceInternalNames) {
+        interfacesList.clear();
+        interfacesList.addAll(interfaceInternalNames);
+    }
+
     private final List<FieldInfo> fieldsList = new ArrayList<>();
 
     /** Adds a field to the class. */
     public void addField(int accessFlags, String name, String descriptor) {
         fieldsList.add(new FieldInfo(accessFlags, name, descriptor));
+    }
+
+    /** Adds an abstract method (no code attribute): interface members. */
+    public void addAbstractMethod(int accessFlags, String name, String descriptor) {
+        methods.add(new MethodInfo(accessFlags | 0x0400, name, descriptor, null,
+                0, 0, new int[0], null, null));
     }
 
     /** Adds a method to the class. */
@@ -152,7 +167,10 @@ public final class ClassFileWriter {
         writeU2(body, accessFlags);
         writeU2(body, thisClassIndex);
         writeU2(body, superClassIndex);
-        writeU2(body, 0); // interface count
+        writeU2(body, interfacesList.size()); // interface count
+        for (String interfaceName : interfacesList) {
+            writeU2(body, pool.classInfo(interfaceName));
+        }
         writeU2(body, fieldsList.size());
         for (FieldInfo f : fieldsList) {
             writeU2(body, f.accessFlags());

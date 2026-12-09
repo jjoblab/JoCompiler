@@ -582,6 +582,54 @@ public final class SemanticAnalyzer {
             }
             return true;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.SwitchExpression se) {
+            // switch expression: analyze the selector and every result;
+            // the type is the common type of the results
+            boolean ok = analyzeExpression(se.selector, scope, attribution);
+            TypeDescriptor selectorType = attribution.get(se.selector);
+            if (ok && (selectorType == null || (!isIntegral(selectorType)
+                    && !isStringType(selectorType) && !isEnumType(selectorType)))) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "switch expression selector must be an int, String or enum",
+                        se.selector.position());
+                ok = false;
+            }
+            TypeDescriptor commonType = null;
+            boolean sawDefault = false;
+            for (var c : se.cases) {
+                if (c.isDefault) {
+                    sawDefault = true;
+                }
+                if (c.constant != null && isEnumType(selectorType)
+                        && c.constant instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression idc
+                        && scope.lookup(idc.name()) == null) {
+                    attribution.put(c.constant, selectorType);
+                    attribution.put("enumCaseConstant:" + System.identityHashCode(c.constant),
+                            TypeDescriptor.BOOLEAN);
+                } else if (c.constant != null) {
+                    ok &= analyzeExpression(c.constant, scope, attribution);
+                }
+                ok &= analyzeExpression(c.result, scope, attribution);
+                TypeDescriptor resultType = attribution.get(c.result);
+                if (resultType != null) {
+                    if (commonType == null || isAssignable(commonType, resultType)) {
+                        commonType = resultType;
+                    }
+                }
+            }
+            if (!sawDefault && !isExhaustiveEnumSwitch(se, selectorType)) {
+                error(DiagnosticCode.SEM_TYPE_MISMATCH,
+                        "switch expression requires a default case (or all enum constants)",
+                        se.position());
+                ok = false;
+            }
+            if (commonType == null) {
+                ok = false;
+            } else {
+                attribution.put(expr, commonType);
+            }
+            return ok;
+        }
         if (expr instanceof InstanceOfExpression io) {
             boolean ok = analyzeExpression(io.operand(), scope, attribution);
             TypeDescriptor operandType = attribution.get(io.operand());
@@ -1308,25 +1356,39 @@ public final class SemanticAnalyzer {
             return rankOf(t) >= rankOf(v);
         }
         // reference assignability: identical, or value's class is a subtype
-        // of target's class (walks the classpath hierarchy)
+        // of target's class — walks the classpath hierarchy including
+        // implemented and inherited interfaces
         if (t.startsWith("L") && v.startsWith("L")) {
             if (t.equals(v)) {
                 return true;
             }
             String targetClass = t.substring(1, t.length() - 1);
             String valueClass = v.substring(1, v.length() - 1);
-            String ancestor = valueClass;
-            int depth = 0;
-            while (ancestor != null && depth < 64) {
-                if (ancestor.equals(targetClass)) {
+            java.util.Set<String> visited = new java.util.HashSet<>();
+            java.util.ArrayDeque<String> queue = new java.util.ArrayDeque<>();
+            queue.add(valueClass);
+            visited.add(valueClass);
+            while (!queue.isEmpty()) {
+                String current = queue.poll();
+                if (current == null) {
+                    continue;
+                }
+                if (current.equals(targetClass)) {
                     return true;
                 }
-                ClassMetadata metadata = classpathLookup(ancestor);
+                ClassMetadata metadata = classpathLookup(current);
                 if (metadata == null) {
-                    return false;
+                    continue;
                 }
-                ancestor = metadata.superName();
-                depth++;
+                String superOf = metadata.superName();
+                if (superOf != null && visited.add(superOf)) {
+                    queue.add(superOf);
+                }
+                for (String interfaceName : metadata.interfaces()) {
+                    if (interfaceName != null && visited.add(interfaceName)) {
+                        queue.add(interfaceName);
+                    }
+                }
             }
             return false;
         }
@@ -1509,6 +1571,12 @@ public final class SemanticAnalyzer {
             attribution.put("staticMethod:" + System.identityHashCode(call),
                     TypeDescriptor.BOOLEAN);
         }
+        // interface-typed receiver: the call lowers to invokeinterface
+        ClassMetadata receiverClass = lookup(receiverType.internalClassName());
+        if (receiverClass != null && receiverClass.isInterface()) {
+            attribution.put("interfaceMethod:" + System.identityHashCode(call),
+                    TypeDescriptor.BOOLEAN);
+        }
         return true;
     }
 
@@ -1523,6 +1591,38 @@ public final class SemanticAnalyzer {
         }
         String declared = declaredParameterizedTypes.get(id.name());
         return declared;
+    }
+
+    /**
+     * True when the switch expression covers every constant of the enum
+     * selector type (exhaustive: no default needed).
+     */
+    private boolean isExhaustiveEnumSwitch(io.jocompiler.frontend.ast.expr.SwitchExpression se,
+                                           TypeDescriptor selectorType) {
+        if (!isEnumType(selectorType)) {
+            return false;
+        }
+        ClassMetadata enumClass = lookup(selectorType.internalClassName());
+        if (enumClass == null) {
+            return false;
+        }
+        java.util.Set<String> constants = new java.util.HashSet<>();
+        for (ClassMetadata.Member f : enumClass.fields()) {
+            // ACC_STATIC and ACC_ENUM(0x4000): real constants only ($VALUES
+            // and other static fields excluded)
+            if ((f.flags() & 0x0008) != 0 && (f.flags() & 0x4000) != 0) {
+                constants.add(f.name());
+            }
+        }
+        for (var c : se.cases) {
+            if (c.constant instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression idc) {
+                constants.remove(idc.name());
+            } else if (c.constant
+                    instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fac) {
+                constants.remove(fac.name());
+            }
+        }
+        return constants.isEmpty();
     }
 
     /** Map of local name -> first type-argument descriptor (M5 generics). */

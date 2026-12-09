@@ -31,6 +31,7 @@ public final class ConstantPoolBuilder {
     public static final int STRING = 8;
     public static final int FIELDREF = 9;
     public static final int METHODREF = 10;
+    public static final int INTERFACEMETHODREF = 11;
     public static final int NAME_AND_TYPE = 12;
 
     public int utf8(String value) {
@@ -81,6 +82,13 @@ public final class ConstantPoolBuilder {
         return intern(new Entry(METHODREF, new int[]{classIndex, natIndex}));
     }
 
+    /** CONSTANT_InterfaceMethodref: required by invokeinterface. */
+    public int interfaceMethodRef(String owner, String name, String descriptor) {
+        int classIndex = classInfo(owner);
+        int natIndex = nameAndType(name, descriptor);
+        return intern(new Entry(INTERFACEMETHODREF, new int[]{classIndex, natIndex}));
+    }
+
     private int intern(Entry entry) {
         Integer existing = index.get(entry);
         if (existing != null) {
@@ -123,7 +131,7 @@ public final class ConstantPoolBuilder {
                 case LONG -> writeU8(out, (Long) entry.payload());
                 case DOUBLE -> writeU8(out, Double.doubleToRawLongBits((Double) entry.payload()));
                 case CLASS, STRING -> writeU2(out, (Integer) entry.payload());
-                case FIELDREF, METHODREF -> {
+                case FIELDREF, METHODREF, INTERFACEMETHODREF -> {
                     int[] parts = (int[]) entry.payload();
                     writeU2(out, parts[0]);
                     writeU2(out, parts[1]);

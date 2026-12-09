@@ -20,6 +20,12 @@ public final class ClassDeclaration extends AstNode {
     private final List<ConstructorDeclaration> constructors;
     /** Enum constant names; null for normal classes. */
     private final List<String> enumConstants;
+    /** Implemented interface simple names; empty for plain classes. */
+    private final List<String> interfaceNames;
+    /** True for an interface declaration itself. */
+    private final boolean isInterfaceDecl;
+    /** Record components; null for non-records. */
+    private final List<RecordComponent> recordComponents;
 
     public ClassDeclaration(SourcePosition position, String name,
                             List<Modifier> modifiers,
@@ -36,6 +42,33 @@ public final class ClassDeclaration extends AstNode {
                             List<ConstructorDeclaration> constructors,
                             List<MethodDeclaration> methods,
                             List<String> enumConstants) {
+        this(position, name, modifiers, superName, fields, constructors, methods,
+                enumConstants, List.of(), false);
+    }
+
+    /** Full form: enums, interfaces and implementing classes. */
+    public ClassDeclaration(SourcePosition position, String name,
+                            List<Modifier> modifiers, String superName,
+                            List<FieldDeclaration> fields,
+                            List<ConstructorDeclaration> constructors,
+                            List<MethodDeclaration> methods,
+                            List<String> enumConstants,
+                            List<String> interfaceNames,
+                            boolean isInterfaceDecl) {
+        this(position, name, modifiers, superName, fields, constructors, methods,
+                enumConstants, interfaceNames, isInterfaceDecl, null);
+    }
+
+    /** Record form: components are stored as field-declaration declarators. */
+    public ClassDeclaration(SourcePosition position, String name,
+                            List<Modifier> modifiers, String superName,
+                            List<FieldDeclaration> fields,
+                            List<ConstructorDeclaration> constructors,
+                            List<MethodDeclaration> methods,
+                            List<String> enumConstants,
+                            List<String> interfaceNames,
+                            boolean isInterfaceDecl,
+                            List<RecordComponent> recordComponents) {
         super(position);
         this.name = name;
         this.superName = superName;
@@ -44,6 +77,10 @@ public final class ClassDeclaration extends AstNode {
         this.fields = List.copyOf(fields);
         this.constructors = List.copyOf(constructors);
         this.enumConstants = enumConstants == null ? null : List.copyOf(enumConstants);
+        this.interfaceNames = List.copyOf(interfaceNames);
+        this.isInterfaceDecl = isInterfaceDecl;
+        this.recordComponents = recordComponents == null ? null
+                : List.copyOf(recordComponents);
     }
 
     public ClassDeclaration(SourcePosition position, String name,
@@ -59,6 +96,9 @@ public final class ClassDeclaration extends AstNode {
         this.fields = List.copyOf(fields);
         this.constructors = List.copyOf(constructors);
         this.enumConstants = null;
+        this.interfaceNames = List.of();
+        this.isInterfaceDecl = false;
+        this.recordComponents = null;
     }
 
     public String name() {
@@ -73,6 +113,30 @@ public final class ClassDeclaration extends AstNode {
     /** Enum constant names in declaration order; null for normal classes. */
     public List<String> enumConstants() {
         return enumConstants;
+    }
+
+    /** Simple names of implemented interfaces; empty for plain classes. */
+    public List<String> interfaceNames() {
+        return interfaceNames;
+    }
+
+    /** True when this declaration is an interface itself. */
+    public boolean isInterface() {
+        return isInterfaceDecl;
+    }
+
+    /** Record components: name/type pairs; null for non-records. */
+    public List<RecordComponent> recordComponents() {
+        return recordComponents;
+    }
+
+    /** One record component: a name and its declared type. */
+    public record RecordComponent(String name, TypeReference type) {
+    }
+
+    /** True when this declaration is a record. */
+    public boolean isRecord() {
+        return recordComponents != null;
     }
 
     /** True when this declaration is an enum (superName is java/lang/Enum). */

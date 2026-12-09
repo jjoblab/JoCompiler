@@ -60,6 +60,11 @@ public final class ClassMetadata {
         return interfaces.clone();
     }
 
+    /** True when the class file carries the ACC_INTERFACE flag. */
+    public boolean isInterface() {
+        return (accessFlags & 0x0200) != 0;
+    }
+
     public int accessFlags() {
         return accessFlags;
     }

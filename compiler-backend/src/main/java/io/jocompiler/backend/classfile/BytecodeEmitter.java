@@ -109,6 +109,8 @@ public final class BytecodeEmitter {
     private final List<Label> frameOrder = new ArrayList<>();
     /** Stack state at the target of each pending goto (linear model aid). */
     private final Map<Label, Frame> gotoArrivals = new java.util.HashMap<>();
+    /** Frames as seen by conditional-branch targets (post-consumption). */
+    private final Map<Label, Frame> branchArrivals = new java.util.HashMap<>();
 
     /** Snapshot of locals and stack at a program point. */
     public record Frame(List<VerificationType> locals, List<String> localNames,
@@ -195,9 +197,18 @@ public final class BytecodeEmitter {
 
     /** Reserves slots (e.g. parameters) with their descriptors, in order. */
     public void reserveLocals(List<String> descriptors, boolean hasThis) {
+        reserveLocals(descriptors, hasThis, "Ljava/lang/Object;");
+    }
+
+    /**
+     * Reserves slots with an explicit receiver descriptor: generated code
+     * (records, enums) knows its own class and frames need the true type.
+     */
+    public void reserveLocals(List<String> descriptors, boolean hasThis,
+                              String receiverDescriptor) {
         int slot = 0;
         if (hasThis) {
-            setLocal(slot, VerificationType.OBJECT, null);
+            setLocal(slot, VerificationType.OBJECT, receiverDescriptor);
             slot = 1;
         }
         for (String d : descriptors) {
@@ -256,6 +267,12 @@ public final class BytecodeEmitter {
     public void bind(Label label) {
         label.bind(instructions.size());
         Frame arrival = gotoArrivals.get(label);
+        if (arrival == null) {
+            // no goto jumped here: a branch may have (its arrival frame is
+            // the truthful state at the label, not the linear simulation
+            // which an earlier goto may have cleared)
+            arrival = branchArrivals.get(label);
+        }
         if (arrival != null) {
             // a goto already jumped here: its transported stack becomes the
             // state at the label; the fall-through must match (verified by
@@ -521,6 +538,19 @@ public final class BytecodeEmitter {
             pop();
         }
         instructions.add(new Instruction(opcode, new int[0], target, comment));
+        // the branch target sees the frame after consumption: remember it
+        // so bind() uses this state even after intervening gotos cleared
+        // the linear simulation
+        Frame arrival = snapshotFrame();
+        Frame existing = branchArrivals.get(target);
+        if (existing == null) {
+            branchArrivals.put(target, arrival);
+        } else if (!stackShapesEqual(existing, arrival)
+                || !existing.stack().equals(arrival.stack())) {
+            // same shapes but different concrete types (e.g. int vs ref):
+            // take the more general interpretation later via bind merge
+            branchArrivals.put(target, arrival);
+        }
     }
 
     /** Emits {@code goto label}; stashes the transported stack state. */
@@ -649,6 +679,24 @@ public final class BytecodeEmitter {
             push(VerificationType.OBJECT, internalName);
         } else {
             push(VerificationType.OBJECT, "L" + internalName + ";");
+        }
+    }
+
+    /**
+     * Emits {@code invokeinterface}: pops receiver and arguments, pushes
+     * the return; the trailing count byte is the receiver-plus-args count.
+     */
+    public void emitInvokeInterface(String owner, String name, String descriptor) {
+        int count = parameterDescriptorsOf(descriptor).size() + 1;
+        int poolIndex = pool.interfaceMethodRef(owner, name, descriptor);
+        instructions.add(new Instruction(0xb9,
+                new int[]{poolIndex, count}, null,
+                "invokeinterface " + owner + "." + name + " " + descriptor));
+        simulateInvokeNoReceiver(descriptor);
+        pop(); // receiver
+        String ret = descriptor.substring(descriptor.indexOf(')') + 1);
+        if (!ret.equals("V")) {
+            push(verificationTypeOf(ret), ret);
         }
     }
 
@@ -952,6 +1000,10 @@ public final class BytecodeEmitter {
         switch (instruction.opcode()) {
             case LDC, NEWARRAY -> writeU1(out, operands[0]);
             case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8, 0xc0, 0xb3, 0xc1 -> writeU2(out, operands[0]);
+            case 0xb9 -> { // invokeinterface: u2 index, u1 count, u1 zero
+                writeU2(out, operands[0]);
+                writeU2(out, (operands[1] << 8) | 0);
+            }
             case ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE, ASTORE ->
                 writeU1(out, operands[0]);
             case BIPUSH -> writeU1(out, operands[0]);
@@ -1007,6 +1059,7 @@ public final class BytecodeEmitter {
                     ASTORE, BIPUSH, NEWARRAY -> 2;
             case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW,
                     SIPUSH, 0xbd, 0xb8, 0xc0, 0xb3, 0xc1 -> 3;
+            case 0xb9 -> 5; // invokeinterface: indexbyte1, indexbyte2, count, 0
             case IINC -> 3;
             default -> instruction.label() != null || instruction.operands().length == 1 ? 3 : 1;
         };

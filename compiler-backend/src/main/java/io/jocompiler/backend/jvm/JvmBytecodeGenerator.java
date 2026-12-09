@@ -89,14 +89,35 @@ public final class JvmBytecodeGenerator {
         superInternalName = unit.type().superName() == null ? "java/lang/Object"
                 : resolveSuperOf(unit.type().superName(), unit);
 
-        // ACC_PUBLIC|ACC_SUPER|ACC_ENUM for enums so Enum.valueOf works
-        int classFlags = unit.type().isEnum() ? 0x4021 : 0x0021;
+        // ACC_PUBLIC|ACC_SUPER|ACC_ENUM for enums so Enum.valueOf works;
+        // interfaces: ACC_INTERFACE|ACC_ABSTRACT|ACC_PUBLIC
+        int classFlags = unit.type().isEnum() ? 0x4021
+                : unit.type().isInterface() ? 0x0601 : 0x0021;
         ClassFileWriter writer = new ClassFileWriter(targetVersion, internalClassName,
                 superInternalName, classFlags, sourceFileName, pool);
 
         if (unit.type().isEnum()) {
             generateEnum(unit, writer);
             return writer.toByteArray();
+        }
+
+        if (unit.type().isInterface()) {
+            generateInterface(unit, writer);
+            return writer.toByteArray();
+        }
+
+        if (unit.type().isRecord()) {
+            generateRecord(unit, writer);
+            return writer.toByteArray();
+        }
+
+        // implemented interfaces in the class file
+        if (!unit.type().interfaceNames().isEmpty()) {
+            java.util.List<String> interfaceInternals = new java.util.ArrayList<>();
+            for (String simpleName : unit.type().interfaceNames()) {
+                interfaceInternals.add(resolveSuperOf(simpleName, unit));
+            }
+            writer.setInterfaces(interfaceInternals);
         }
 
         // fields
@@ -231,6 +252,208 @@ public final class JvmBytecodeGenerator {
         valueOf.emitReturn(selfDescriptor);
         writer.addMethod(0x0009, "valueOf", "(Ljava/lang/String;)" + selfDescriptor,
                 valueOf.assemble(), valueOf.maxStack(), valueOf.maxLocals(), new int[0]);
+    }
+
+    /**
+     * An interface declaration: abstract public methods (no Code
+     * attribute), super is java/lang/Object.
+     */
+    private void generateInterface(CompilationUnit unit, ClassFileWriter writer) {
+        for (var method : unit.type().methods()) {
+            String descriptor = methodDescriptorOf(method);
+            // 0x0001 public | 0x0400 abstract (class flags carry INTERFACE)
+            writer.addAbstractMethod(0x0001, method.name(), descriptor);
+        }
+    }
+
+    /**
+     * Synthesises a record: private final fields, the canonical
+     * constructor, accessors (x()), toString() with component values.
+     * equals/hashCode fall back to java.lang.Object identity (documented).
+     */
+    private void generateRecord(CompilationUnit unit, ClassFileWriter writer) {
+        String recordName = internalClassName;
+        var components = unit.type().recordComponents();
+        StringBuilder ctorParams = new StringBuilder("(");
+        // private final fields
+        for (var component : components) {
+            String descriptor = sourceTypeToDescriptor(component.type().name(),
+                    component.type().arrayDimensions()).descriptor();
+            writer.addField(0x0012, component.name(), descriptor); // private final
+            ctorParams.append(descriptor);
+        }
+        ctorParams.append(")V");
+
+        // canonical constructor: aload_0; invokespecial Record.<init>;
+        // then one field store per parameter
+        BytecodeEmitter ctor = new BytecodeEmitter(pool);
+        List<String> paramDescriptors = new ArrayList<>();
+        for (var component : components) {
+            paramDescriptors.add(sourceTypeToDescriptor(component.type().name(),
+                    component.type().arrayDimensions()).descriptor());
+        }
+        ctor.reserveLocals(paramDescriptors, true, "L" + recordName + ";");
+        ctor.emitLoadLocal(0, "L" + recordName + ";");
+        ctor.emitInvokeSpecial("java/lang/Record", "<init>", "()V");
+        int slot = 1;
+        for (var component : components) {
+            String fieldDescriptor = paramDescriptors.get(components.indexOf(component));
+            ctor.emitLoadLocal(0, "L" + recordName + ";");
+            ctor.emitLoadLocal(slot, fieldDescriptor);
+            ctor.emitPutField(recordName, component.name(), fieldDescriptor);
+            slot += isTwoSlot(fieldDescriptor) ? 2 : 1;
+        }
+        ctor.emitReturn("V");
+        writer.addMethod(0x0001, "<init>", ctorParams.toString(), ctor.assemble(),
+                ctor.maxStack(), ctor.maxLocals(), new int[0],
+                ctor.stackMapTable(), null);
+
+        // accessors: public T name() { return this.name; }
+        for (var component : components) {
+            String fieldDescriptor = sourceTypeToDescriptor(component.type().name(),
+                    component.type().arrayDimensions()).descriptor();
+            BytecodeEmitter accessor = new BytecodeEmitter(pool);
+            accessor.reserveLocals(List.of(), true, "L" + recordName + ";");
+            accessor.emitLoadLocal(0, "L" + recordName + ";");
+            accessor.emitGetField(recordName, component.name(), fieldDescriptor);
+            accessor.emitReturn(fieldDescriptor);
+            writer.addMethod(0x0001, component.name(), "()" + fieldDescriptor,
+                    accessor.assemble(), accessor.maxStack(), accessor.maxLocals(), new int[0],
+                    accessor.stackMapTable(), null);
+        }
+
+        // toString(): "Name[x=1, y=2]"
+        BytecodeEmitter toString = new BytecodeEmitter(pool);
+        toString.reserveLocals(List.of(), true, "L" + recordName + ";");
+        toString.emitNewStringBuilder();
+        toString.emitLdcString(recordName.substring(recordName.lastIndexOf('/') + 1)
+                + "[");
+        toString.emitInvokeVirtual("java/lang/StringBuilder", "append",
+                "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+        boolean first = true;
+        for (var component : components) {
+            String fieldDescriptor = sourceTypeToDescriptor(component.type().name(),
+                    component.type().arrayDimensions()).descriptor();
+            if (!first) {
+                toString.emitLdcString(", ");
+                toString.emitInvokeVirtual("java/lang/StringBuilder", "append",
+                        "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+            }
+            first = false;
+            toString.emitLdcString(component.name() + "=");
+            toString.emitInvokeVirtual("java/lang/StringBuilder", "append",
+                    "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+            toString.emitLoadLocal(0, "L" + recordName + ";");
+            toString.emitGetField(recordName, component.name(), fieldDescriptor);
+            String appendDescriptor = appendDescriptorOf(fieldDescriptor);
+            toString.emitInvokeVirtual("java/lang/StringBuilder", "append", appendDescriptor);
+        }
+        toString.emitLdcString("]");
+        toString.emitInvokeVirtual("java/lang/StringBuilder", "append",
+                "(Ljava/lang/String;)Ljava/lang/StringBuilder;");
+        toString.emitInvokeVirtual("java/lang/StringBuilder", "toString",
+                "()Ljava/lang/String;");
+        toString.emitReturn("Ljava/lang/String;");
+        writer.addMethod(0x0001, "toString", "()Ljava/lang/String;", toString.assemble(),
+                toString.maxStack(), toString.maxLocals(), new int[0],
+                toString.stackMapTable(), null);
+
+        // equals(Object): identity, or same class with all components equal
+        BytecodeEmitter equals = new BytecodeEmitter(pool);
+        equals.reserveLocals(List.of("Ljava/lang/Object;"), true,
+                "L" + recordName + ";");
+        BytecodeEmitter.Label compareLabel = equals.newLabel();
+        BytecodeEmitter.Label trueLabel = equals.newLabel();
+        BytecodeEmitter.Label falseLabel = equals.newLabel();
+        // this == arg -> true
+        equals.emitLoadLocal(0, "L" + recordName + ";");
+        equals.emitLoadLocal(1, "Ljava/lang/Object;");
+        equals.emitBranch(0xa6 /* if_acmpne */, compareLabel, 2, "not identical");
+        equals.emitIntConstant(1);
+        equals.emitGoto(trueLabel, "identical -> true");
+        // arg instanceof Name -> compare components
+        equals.bind(compareLabel);
+        equals.emitLoadLocal(1, "Ljava/lang/Object;");
+        equals.emitInstanceof(recordName);
+        equals.emitBranch(0x99 /* ifeq -> false */, falseLabel, 1, "not an instance");
+        for (var component : components) {
+            String fieldDescriptor = sourceTypeToDescriptor(component.type().name(),
+                    component.type().arrayDimensions()).descriptor();
+            equals.emitLoadLocal(1, "Ljava/lang/Object;");
+            equals.emitCheckCast(recordName);
+            equals.emitGetField(recordName, component.name(), fieldDescriptor);
+            equals.emitLoadLocal(0, "L" + recordName + ";");
+            equals.emitGetField(recordName, component.name(), fieldDescriptor);
+            if (fieldDescriptor.startsWith("L") || fieldDescriptor.startsWith("[")) {
+                // reference: Objects.equals(a, b)
+                equals.emitInvokeStatic("java/util/Objects", "equals",
+                        "(Ljava/lang/Object;Ljava/lang/Object;)Z");
+                equals.emitBranch(0x99 /* ifeq -> false */, falseLabel, 1,
+                        "component differs");
+            } else {
+                // primitive family: if_icmpne -> false
+                equals.emitBranch(0xa0, falseLabel, 2, "component differs");
+            }
+        }
+        // all components equal -> true
+        equals.emitIntConstant(1);
+        equals.emitGoto(trueLabel, "all equal -> true");
+        // exits: false then true (both bound exactly once)
+        equals.bind(falseLabel);
+        equals.emitIntConstant(0);
+        equals.emitGoto(trueLabel, "false result");
+        equals.bind(trueLabel);
+        equals.emitReturn("Z");
+        writer.addMethod(0x0001, "equals", "(Ljava/lang/Object;)Z", equals.assemble(),
+                equals.maxStack(), equals.maxLocals(), new int[0],
+                equals.stackMapTable(), null);
+
+        // hashCode(): the sum of component hashCodes (int components)
+        BytecodeEmitter hashCode = new BytecodeEmitter(pool);
+        hashCode.reserveLocals(List.of(), true, "L" + recordName + ";");
+        for (var component : components) {
+            String fieldDescriptor = sourceTypeToDescriptor(component.type().name(),
+                    component.type().arrayDimensions()).descriptor();
+            hashCode.emitLoadLocal(0, "L" + recordName + ";");
+            hashCode.emitGetField(recordName, component.name(), fieldDescriptor);
+            if (fieldDescriptor.length() == 1) {
+                // int components: use the value itself (Integer.hashCode)
+                hashCode.emitInvokeStatic("java/lang/Integer", "hashCode",
+                        "(I)I");
+            } else {
+                hashCode.emitCheckCast("java/lang/Object");
+                hashCode.emitInvokeStatic("java/util/Objects", "hashCode",
+                        "(Ljava/lang/Object;)I");
+            }
+        }
+        // sum: iadd per component beyond the first
+        for (int i = 1; i < components.size(); i++) {
+            hashCode.emit(0x60, "iadd");
+        }
+        hashCode.emitReturn("I");
+        writer.addMethod(0x0001, "hashCode", "()I", hashCode.assemble(),
+                hashCode.maxStack(), hashCode.maxLocals(), new int[0],
+                hashCode.stackMapTable(), null);
+    }
+
+    /** append() descriptor of StringBuilder for a field type. */
+    private String appendDescriptorOf(String fieldDescriptor) {
+        return switch (fieldDescriptor) {
+            case "I" -> "(I)Ljava/lang/StringBuilder;";
+            case "J" -> "(J)Ljava/lang/StringBuilder;";
+            case "Z" -> "(Z)Ljava/lang/StringBuilder;";
+            case "C" -> "(C)Ljava/lang/StringBuilder;";
+            case "B" -> "(B)Ljava/lang/StringBuilder;";
+            case "S" -> "(S)Ljava/lang/StringBuilder;";
+            case "F" -> "(F)Ljava/lang/StringBuilder;";
+            case "D" -> "(D)Ljava/lang/StringBuilder;";
+            default -> "(Ljava/lang/Object;)Ljava/lang/StringBuilder;";
+        };
+    }
+
+    /** True when a descriptor occupies two local slots (long/double). */
+    private boolean isTwoSlot(String descriptor) {
+        return descriptor.equals("J") || descriptor.equals("D");
     }
 
     private String constructorDescriptorOf(io.jocompiler.frontend.ast.ConstructorDeclaration ctor) {
@@ -895,6 +1118,10 @@ public final class JvmBytecodeGenerator {
             generateBinary(bin, emitter, localSlots);
             return;
         }
+        if (expr instanceof io.jocompiler.frontend.ast.expr.SwitchExpression se) {
+            generateSwitchExpression(se, emitter, localSlots);
+            return;
+        }
         if (expr instanceof io.jocompiler.frontend.ast.expr.InstanceOfExpression io) {
             // operand; instanceof T (pattern binding handled by the caller's
             // condition lowering: dup + branch + checkcast + astore)
@@ -1009,6 +1236,22 @@ public final class JvmBytecodeGenerator {
                     "staticMethod:" + System.identityHashCode(call)) != null;
             if (classQualifier && staticResolved) {
                 emitter.emitInvokeStatic(owner, call.name(), callDescriptor);
+                return;
+            }
+            // interface-typed receiver: invokeinterface through the
+            // interface itself (marked by the semantic pass)
+            TypeDescriptor receiverType = typeOf(call.receiver());
+            if (receiverType != null && receiverType.internalClassName() != null
+                    && attribution.get("interfaceMethod:" + System.identityHashCode(call)) != null) {
+                String interfaceOwner = receiverType.internalClassName();
+                emitter.emitInvokeInterface(interfaceOwner, call.name(), callDescriptor);
+                // generics: cast the erased Object return
+                if (attribution.get("castAfterCall:" + System.identityHashCode(call)) != null) {
+                    String substituted = typeOf(call).descriptor();
+                    if (substituted.startsWith("L")) {
+                        emitter.emitCheckCast(substituted.substring(1, substituted.length() - 1));
+                    }
+                }
                 return;
             }
             emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
@@ -1257,6 +1500,94 @@ public final class JvmBytecodeGenerator {
             case "D" -> "java/lang/Double";
             default -> null;
         };
+    }
+
+    /**
+     * Switch expression lowering: comparison chain (int or enum selector);
+     * the matched case evaluates its result expression, every path jumps
+     * to end where the value sits on the operand stack.
+     */
+    private void generateSwitchExpression(io.jocompiler.frontend.ast.expr.SwitchExpression se,
+                                         BytecodeEmitter emitter,
+                                         Map<String, Integer> localSlots) {
+        TypeDescriptor selectorType = typeOf(se.selector);
+        TypeDescriptor resultType = typeOf(se);
+        String resultDescriptor = resultType.descriptor();
+        boolean enumSelector = selectorType.descriptor().startsWith("L");
+        BytecodeEmitter.Label endLabel = emitter.newLabel();
+        // selector in a temp local; each comparison re-reads it
+        Map<String, Integer> switchSlots = new HashMap<>(localSlots);
+        int selectorSlot = allocateSlot(switchSlots, "$swx" + System.identityHashCode(se),
+                selectorType.descriptor(), emitter);
+        generateExpression(se.selector, emitter, localSlots);
+        emitter.emitStoreLocal(selectorSlot, selectorType.descriptor());
+
+        boolean hasDefault = se.cases.stream().anyMatch(c -> c.isDefault);
+        int caseCount = (int) se.cases.stream().filter(c -> !c.isDefault).count();
+        int caseIndex = 0;
+        for (var c : se.cases) {
+            if (c.isDefault) {
+                continue;
+            }
+            caseIndex++;
+            boolean lastWithoutDefault = !hasDefault && caseIndex == caseCount;
+            if (lastWithoutDefault) {
+                // exhaustive switch without default: the last case is the
+                // fall-through — no comparison, its value is the result
+                generateExpression(c.result, emitter, localSlots);
+                emitter.emitGoto(endLabel, "value ready");
+                continue;
+            }
+            BytecodeEmitter.Label thisNext = emitter.newLabel();
+            emitter.emitLoadLocal(selectorSlot, selectorType.descriptor());
+            if (enumSelector) {
+                String enumInternal = selectorType.internalClassName();
+                String constantName = enumConstantNameOf(c.constant);
+                emitter.emitGetStatic(enumInternal, constantName, "L" + enumInternal + ";");
+                emitter.emitBranch(0xa6 /* if_acmpne */, thisNext, 2, "if not this case");
+            } else {
+                // int selector: constant must be an int literal
+                int constantValue = intConstantOf(c.constant);
+                emitter.emitIntConstant(constantValue);
+                emitter.emitBranch(0xa0 /* if_icmpne */, thisNext, 2,
+                        "if not this case");
+            }
+            // result expression then jump to end
+            generateExpression(c.result, emitter, localSlots);
+            emitter.emitGoto(endLabel, "value ready");
+            emitter.bind(thisNext);
+        }
+        // default: its result expression
+        for (var c : se.cases) {
+            if (c.isDefault) {
+                generateExpression(c.result, emitter, localSlots);
+                break;
+            }
+        }
+        emitter.bind(endLabel);
+        // the value may be narrower than the expression's type: widen
+        emitConversionTo(emitter, resultType, resultDescriptor);
+    }
+
+    /** Int constant of a case label (int literal or char). */
+    private int intConstantOf(Expression constant) {
+        if (constant instanceof io.jocompiler.frontend.ast.expr.IntLiteral lit) {
+            return lit.value();
+        }
+        internalError("int switch case must be an int literal", constant.position());
+        return 0;
+    }
+
+    /** Name of an enum case constant of a switch expression. */
+    private String enumConstantNameOf(Expression constant) {
+        if (constant instanceof io.jocompiler.frontend.ast.expr.IdentifierExpression id) {
+            return id.name();
+        }
+        if (constant instanceof io.jocompiler.frontend.ast.expr.FieldAccessExpression fa) {
+            return fa.name();
+        }
+        internalError("enum case must be a constant name", constant.position());
+        return "<error>";
     }
 
     /** Internal name of an instanceof tested type. */
@@ -1584,6 +1915,21 @@ public final class JvmBytecodeGenerator {
             return;
         }
         if (condition instanceof BinaryExpression bin && isComparison(bin.operator())) {
+            // reference equality (== / !=): if_acmp* on the raw references
+            TypeDescriptor leftType = typeOf(bin.left());
+            TypeDescriptor rightType = typeOf(bin.right());
+            boolean refCompare = leftType != null && rightType != null
+                    && leftType.isReference() && rightType.isReference()
+                    && (bin.operator() == BinaryExpression.Operator.EQ
+                        || bin.operator() == BinaryExpression.Operator.NE);
+            if (refCompare) {
+                generateExpression(bin.left(), emitter, localSlots);
+                generateExpression(bin.right(), emitter, localSlots);
+                int opcode = bin.operator() == BinaryExpression.Operator.EQ
+                        ? 0xa6 /* if_acmpne to false */ : 0xa5 /* if_acmpeq to false */;
+                emitter.emitBranch(opcode, falseTarget, 2, "if_acmp false");
+                return;
+            }
             // direct comparison: operands then if_icmp<op> to falseTarget
             String promotion = promotionTypeOf(bin);
             generateExpression(bin.left(), emitter, localSlots);
@@ -1707,6 +2053,27 @@ public final class JvmBytecodeGenerator {
         // comparisons produce boolean: load both, compare, iconst, or if-cmp
         String leftType = typeOf(bin.left()).descriptor();
         String rightType = typeOf(bin.right()).descriptor();
+        // reference equality (== / !=): if_acmp* over raw references
+        boolean refCompare = (leftType.startsWith("L") || leftType.startsWith("["))
+                && (rightType.startsWith("L") || rightType.startsWith("["))
+                && (bin.operator() == BinaryExpression.Operator.EQ
+                    || bin.operator() == BinaryExpression.Operator.NE);
+        if (refCompare) {
+            generateExpression(bin.left(), emitter, localSlots);
+            generateExpression(bin.right(), emitter, localSlots);
+            BytecodeEmitter.Label trueLabel = emitter.newLabel();
+            BytecodeEmitter.Label end = emitter.newLabel();
+            // EQ -> if_acmpeq jumps when equal; NE -> if_acmpne
+            int opcode = bin.operator() == BinaryExpression.Operator.EQ
+                    ? 0xa5 : 0xa6;
+            emitter.emitBranch(opcode, trueLabel, 2, "if_acmp true");
+            emitter.emitIntConstant(0);
+            emitter.emitGoto(end, "goto end");
+            emitter.bind(trueLabel);
+            emitter.emitIntConstant(1);
+            emitter.bind(end);
+            return;
+        }
         String promotion = promotionTypeOf(bin);
         generateExpression(bin.left(), emitter, localSlots);
         emitConversionTo(emitter, typeOf(bin.left()), promotion);

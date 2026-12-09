@@ -113,4 +113,9 @@ public interface AstVisitor<R, P> {
     R visitNewArrayExpression(io.jocompiler.frontend.ast.expr.NewArrayExpression node, P param);
 
     R visitArrayAccessExpression(io.jocompiler.frontend.ast.expr.ArrayAccessExpression node, P param);
+
+    /** Switch expressions (M6): default returns null like other unhandled nodes. */
+    default R visitSwitchExpression(io.jocompiler.frontend.ast.expr.SwitchExpression node, P param) {
+        return null;
+    }
 }

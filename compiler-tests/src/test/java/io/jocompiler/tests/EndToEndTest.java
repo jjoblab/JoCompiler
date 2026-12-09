@@ -165,8 +165,9 @@ public class EndToEndTest {
     public void unsupportedConstructIsExplicit() throws IOException {
         JavaCompiler compiler = JoCompiler.create();
         SourceManager sources = new SourceManager();
-        SourceSnapshot snapshot = sources.virtual("Iface.java",
-                "public interface Iface { void m(); }");
+        // annotations remain unsupported with an explicit diagnostic
+        SourceSnapshot snapshot = sources.virtual("Ann.java",
+                "public @interface Ann { }");
         CompilationRequest request = CompilationRequest.builder()
                 .addSource(snapshot)
                 .outputDirectory(Files.createTempDirectory("jocompiler-test"))
@@ -175,6 +176,21 @@ public class EndToEndTest {
         assertFalse(result.success());
         assertTrue(result.diagnostics().stream().anyMatch(d ->
                 d.message().contains("not supported")));
+    }
+
+    @Test
+    public void interfaceNowCompiles() throws IOException {
+        JavaCompiler compiler = JoCompiler.create();
+        SourceManager sources = new SourceManager();
+        // interfaces are supported since M6: this must compile cleanly
+        SourceSnapshot snapshot = sources.virtual("Iface.java",
+                "public interface Iface { void m(); }");
+        CompilationRequest request = CompilationRequest.builder()
+                .addSource(snapshot)
+                .outputDirectory(Files.createTempDirectory("jocompiler-test"))
+                .build();
+        CompilationResult result = compiler.compile(request);
+        assertTrue("interface should compile: " + result.diagnostics(), result.success());
     }
 
     @Test

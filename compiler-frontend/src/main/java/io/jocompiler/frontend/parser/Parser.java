@@ -123,10 +123,13 @@ public final class Parser {
             take();
         } else if (peek() == TokenType.ENUM) {
             return parseEnumDeclaration(start, modifiers);
-        } else if (peek() == TokenType.INTERFACE || peek() == TokenType.RECORD
-                || peek() == TokenType.AT) {
+        } else if (peek() == TokenType.INTERFACE) {
+            return parseInterfaceDeclaration(start, modifiers);
+        } else if (peek() == TokenType.RECORD) {
+            return parseRecordDeclaration(start, modifiers);
+        } else if (peek() == TokenType.AT) {
             error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "interfaces and records are not supported in v1 (planned: M6 for records)", current());
+                    "annotations are not supported", current());
             // Recover: skip to EOF to avoid cascading errors.
             while (peek() != TokenType.EOF) {
                 take();
@@ -162,11 +165,13 @@ public final class Parser {
             take();
             superName = parseTypeReference().name();
         }
+        List<String> implementsList = new ArrayList<>();
         if (peek() == TokenType.IMPLEMENTS) {
-            error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
-                    "interfaces are not supported (planned: M3)", current());
-            while (peek() != TokenType.LBRACE && peek() != TokenType.EOF) {
+            take();
+            implementsList.add(IdentifierOrKeywordAsName());
+            while (peek() == TokenType.COMMA) {
                 take();
+                implementsList.add(IdentifierOrKeywordAsName());
             }
         }
         expect(TokenType.LBRACE);
@@ -182,7 +187,110 @@ public final class Parser {
         if (name == null) {
             return null;
         }
-        return new ClassDeclaration(start, name, modifiers, superName, fields, constructors, methods);
+        return new ClassDeclaration(start, name, modifiers, superName, fields,
+                constructors, methods, null, implementsList, false);
+    }
+
+    /**
+     * interface Name { void m(); } — M6 subset: abstract methods (no
+     * bodies), no default methods, no constants.
+     */
+    private ClassDeclaration parseInterfaceDeclaration(SourcePosition start,
+                                                       List<Modifier> modifiers) {
+        expect(TokenType.INTERFACE);
+        String name = expectIdentifier("interface name");
+        // type parameters: skipped (erasure)
+        if (peek() == TokenType.LT) {
+            int depth = 0;
+            while (peek() != TokenType.EOF) {
+                TokenType t = take().type();
+                if (t == TokenType.LT) {
+                    depth++;
+                } else if (t == TokenType.GT) {
+                    depth--;
+                } else if (t == TokenType.SHR) {
+                    depth -= 2;
+                } else if (t == TokenType.USHR) {
+                    depth -= 3;
+                }
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
+        expect(TokenType.LBRACE);
+        List<MethodDeclaration> methods = new ArrayList<>();
+        List<FieldDeclaration> noFields = new ArrayList<>();
+        List<ConstructorDeclaration> noCtors = new ArrayList<>();
+        while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+            parseClassMember(name, noFields, new ArrayList<>(), methods);
+        }
+        expect(TokenType.RBRACE);
+        return new ClassDeclaration(start, name, modifiers, null,
+                noFields, noCtors, methods, null, List.of(), true);
+    }
+
+    /**
+     * record Point(int x, int y) { } — components plus an optional body of
+     * methods. The generator synthesises the canonical constructor,
+     * accessors, equals, hashCode and toString.
+     */
+    private ClassDeclaration parseRecordDeclaration(SourcePosition start,
+                                                     List<Modifier> modifiers) {
+        expect(TokenType.RECORD);
+        String name = expectIdentifier("record name");
+        // type parameters: skipped (erasure)
+        if (peek() == TokenType.LT) {
+            int depth = 0;
+            while (peek() != TokenType.EOF) {
+                TokenType t = take().type();
+                if (t == TokenType.LT) {
+                    depth++;
+                } else if (t == TokenType.GT) {
+                    depth--;
+                } else if (t == TokenType.SHR) {
+                    depth -= 2;
+                } else if (t == TokenType.USHR) {
+                    depth -= 3;
+                }
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
+        expect(TokenType.LPAREN);
+        List<io.jocompiler.frontend.ast.ClassDeclaration.RecordComponent> components =
+                new ArrayList<>();
+        while (peek() != TokenType.RPAREN && peek() != TokenType.EOF) {
+            TypeReference type = parseTypeReference();
+            String componentName = expectIdentifier("record component name");
+            components.add(new io.jocompiler.frontend.ast.ClassDeclaration.RecordComponent(
+                    componentName, type));
+            if (peek() == TokenType.COMMA) {
+                take();
+            }
+        }
+        expect(TokenType.RPAREN);
+        // implements clause
+        List<String> implementsList = new ArrayList<>();
+        if (peek() == TokenType.IMPLEMENTS) {
+            take();
+            implementsList.add(IdentifierOrKeywordAsName());
+            while (peek() == TokenType.COMMA) {
+                take();
+                implementsList.add(IdentifierOrKeywordAsName());
+            }
+        }
+        expect(TokenType.LBRACE);
+        List<MethodDeclaration> methods = new ArrayList<>();
+        List<FieldDeclaration> noFields = new ArrayList<>();
+        List<ConstructorDeclaration> noCtors = new ArrayList<>();
+        while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+            parseClassMember(name, noFields, new ArrayList<>(), methods);
+        }
+        expect(TokenType.RBRACE);
+        return new ClassDeclaration(start, name, modifiers, "java/lang/Record",
+                noFields, noCtors, methods, null, implementsList, false, components);
     }
 
     /**
@@ -606,6 +714,56 @@ public final class Parser {
         return new io.jocompiler.frontend.ast.stmt.TryStatement(start, tryBody, catches, finallyBody);
     }
 
+    /**
+     * Switch expression: {@code switch (x) { case 1 -> 10; default -> 0; }}.
+     * Arrow cases only (block bodies with yield arrive later).
+     */
+    private Expression parseSwitchExpression() {
+        SourcePosition start = current().position();
+        expect(TokenType.SWITCH);
+        expect(TokenType.LPAREN);
+        Expression selector = parseExpression();
+        expect(TokenType.RPAREN);
+        expect(TokenType.LBRACE);
+        List<io.jocompiler.frontend.ast.expr.SwitchExpression.Case> cases = new ArrayList<>();
+        while (peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+            boolean isDefault = false;
+            io.jocompiler.frontend.ast.Expression constant = null;
+            if (peek() == TokenType.CASE) {
+                take();
+                constant = parseExpression();
+            } else if (peek() == TokenType.DEFAULT) {
+                take();
+                isDefault = true;
+            } else {
+                error(DiagnosticCode.PARSE_EXPECTED, "expected 'case' or 'default'", current());
+                while (peek() != TokenType.CASE && peek() != TokenType.DEFAULT
+                        && peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+                    take();
+                }
+                continue;
+            }
+            if (peek() == TokenType.ARROW) {
+                take();
+            } else {
+                error(DiagnosticCode.UNSUPPORTED_CONSTRUCT,
+                        "switch expressions use '->' cases (':' bodies are statements)", current());
+                // recover to the next case
+                while (peek() != TokenType.CASE && peek() != TokenType.DEFAULT
+                        && peek() != TokenType.RBRACE && peek() != TokenType.EOF) {
+                    take();
+                }
+                continue;
+            }
+            Expression result = parseExpression();
+            expect(TokenType.SEMICOLON);
+            cases.add(new io.jocompiler.frontend.ast.expr.SwitchExpression.Case(
+                    isDefault ? null : constant, isDefault, result));
+        }
+        expect(TokenType.RBRACE);
+        return new io.jocompiler.frontend.ast.expr.SwitchExpression(start, selector, cases);
+    }
+
     private Statement parseSwitchStatement() {
         SourcePosition start = current().position();
         expect(TokenType.SWITCH);
@@ -1021,6 +1179,10 @@ public final class Parser {
     private Expression parsePrimary() {
         Token token = current();
         switch (peek()) {
+            case SWITCH: {
+                // switch expression (M6): switch (x) { case 1 -> 10; ... }
+                return parseSwitchExpression();
+            }
             case STRING_LITERAL:
                 take();
                 return new StringLiteral(token.position(), token.text());

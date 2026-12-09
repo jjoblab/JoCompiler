@@ -118,8 +118,9 @@ public class ParserTest {
     @Test
     public void unsupportedConstructGetsExplicitDiagnostic() {
         DiagnosticReporter reporter = new DiagnosticReporter();
-        // interfaces remain unsupported across milestones: explicit diagnostic
-        parse("interface I { }", reporter);
+        // records are supported since M6; annotations stay unsupported
+        // with an explicit diagnostic
+        parse("@interface Ann { }", reporter);
         boolean hasUnsupported = reporter.all().stream()
                 .anyMatch(d -> d.message().contains("not supported"));
         assertTrue("expected an explicit unsupported-feature message", hasUnsupported);
