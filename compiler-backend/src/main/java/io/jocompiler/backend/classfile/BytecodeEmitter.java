@@ -769,34 +769,48 @@ public final class BytecodeEmitter {
     // ------------------------------------------------------------------
     // Invoke simulation
 
-    /** Like {@link #simulateInvoke} without popping a receiver. */
-    private void simulateInvokeNoReceiver(String descriptor) {
+    /** Parses a method descriptor into its parameter descriptors. */
+    private static java.util.List<String> parameterDescriptorsOf(String descriptor) {
         String params = descriptor.substring(1, descriptor.indexOf(')'));
-        int i = params.length();
-        while (i > 0) {
-            char c = params.charAt(i - 1);
-            if (c == ';') {
-                int open = params.lastIndexOf('L', i - 1);
-                pop();
-                i = open;
+        java.util.List<String> list = new ArrayList<>(4);
+        int i = 0;
+        while (i < params.length()) {
+            char c = params.charAt(i);
+            if (c == 'L') {
+                int semi = params.indexOf(';', i);
+                list.add(params.substring(i, semi + 1));
+                i = semi + 1;
             } else if (c == '[') {
-                int start = i - 1;
-                while (start > 0 && params.charAt(start - 1) == '[') {
-                    start--;
+                int j = i;
+                while (j < params.length() && params.charAt(j) == '[') {
+                    j++;
                 }
-                if (start > 0 && params.charAt(start - 1) == 'L') {
-                    int open = params.lastIndexOf('L', start - 1);
-                    pop();
-                    i = open;
+                if (j < params.length() && params.charAt(j) == 'L') {
+                    int semi = params.indexOf(';', j);
+                    list.add(params.substring(i, semi + 1));
+                    i = semi + 1;
                 } else {
-                    pop();
-                    i = start;
+                    list.add(params.substring(i, j + 1));
+                    i = j + 1;
                 }
             } else {
-                pop();
-                i--;
+                list.add(params.substring(i, i + 1));
+                i++;
             }
         }
+        return list;
+    }
+
+    /** Pops each parameter (two-slot values handled inside pop). */
+    private void popParameters(String descriptor) {
+        for (String ignored : parameterDescriptorsOf(descriptor)) {
+            pop();
+        }
+    }
+
+    /** Like {@link #simulateInvoke} without popping a receiver (static calls). */
+    private void simulateInvokeNoReceiver(String descriptor) {
+        popParameters(descriptor);
         String ret = descriptor.substring(descriptor.indexOf(')') + 1);
         if (!ret.equals("V")) {
             push(verificationTypeOf(ret), ret);
@@ -804,34 +818,7 @@ public final class BytecodeEmitter {
     }
 
     private void simulateInvoke(String descriptor) {
-        String params = descriptor.substring(1, descriptor.indexOf(')'));
-        // walk parameter descriptors from the right
-        int i = params.length();
-        while (i > 0) {
-            char c = params.charAt(i - 1);
-            if (c == ';') {
-                int open = params.lastIndexOf('L', i - 1);
-                pop();
-                i = open;
-            } else if (c == '[') {
-                // array descriptor: could be [I, [[I, [Ljava/lang/...;
-                int start = i - 1;
-                while (start > 0 && params.charAt(start - 1) == '[') {
-                    start--;
-                }
-                if (start > 0 && params.charAt(start - 1) == 'L') {
-                    int open = params.lastIndexOf('L', start - 1);
-                    pop();
-                    i = open;
-                } else {
-                    pop();
-                    i = start;
-                }
-            } else {
-                pop();
-                i--;
-            }
-        }
+        popParameters(descriptor);
         pop(); // receiver
         String ret = descriptor.substring(descriptor.indexOf(')') + 1);
         if (!ret.equals("V")) {
@@ -839,8 +826,6 @@ public final class BytecodeEmitter {
         }
     }
 
-    // ------------------------------------------------------------------
-    // Assembly
 
     /** Serialises the instruction stream with resolved branch offsets. */
     public byte[] assemble() {

@@ -151,7 +151,8 @@ public class Milestone4Test {
 
     @Test
     public void arrayAsFieldAndParameter() throws Exception {
-        assertEquals("1\n2\n3\n", compileAndRun("Arr", """
+        // reference: javac prints 1, 2, 6 (sum of 1+2+3)
+        assertEquals("1\n2\n6\n", compileAndRun("Arr", """
                 public class Arr {
                     private int[] items = new int[3];
 
