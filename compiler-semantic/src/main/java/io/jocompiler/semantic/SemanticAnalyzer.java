@@ -171,6 +171,20 @@ public final class SemanticAnalyzer {
         if (stmt instanceof LocalVariableStatement local) {
             TypeDescriptor type = sourceTypeToDescriptor(local.type().name(),
                     local.type().arrayDimensions());
+            // M5 generics: remember the parameterized type argument for casts
+            if (local.type().isParameterized()
+                    && local.type().typeArguments().size() == 1) {
+                // substitution of erased Object returns is only sound for
+                // single-argument generics (List<String>, Box<T>)
+                String argName = local.type().typeArguments().get(0).name();
+                String resolvedArg = resolveClassName(argName);
+                TypeDescriptor argType = sourceTypeToDescriptor(
+                        resolvedArg != null ? resolvedArg : argName,
+                        local.type().typeArguments().get(0).arrayDimensions());
+                for (var declarator : local.variables()) {
+                    declaredParameterizedTypes.put(declarator.name(), argType.descriptor());
+                }
+            }
             boolean ok = true;
             for (var declarator : local.variables()) {
                 if (declarator.initializer() != null) {
@@ -610,7 +624,8 @@ public final class SemanticAnalyzer {
                         .substring(0, ctor.descriptor().indexOf(')') + 1);
                 if (ctorParams.equals(params.toString())
                         || (ctorParams.equals("(Ljava/lang/String;)")
-                            && params.toString().startsWith("(Ljava/lang/String;"))) {
+                            && params.toString().startsWith("(Ljava/lang/String;"))
+                        || isErasedConstructorCompatible(ctorParams, params.toString())) {
                     ctorDescriptor = ctor.descriptor();
                     break;
                 }
@@ -730,6 +745,76 @@ public final class SemanticAnalyzer {
         attribution.put("implicitThis:" + System.identityHashCode(call),
                 TypeDescriptor.BOOLEAN); // marker used by the generator
         return true;
+    }
+
+    /**
+     * True when the constructor's parameter is the erased Object and the
+     * call passes one reference argument (generics erasure).
+     */
+    /**
+     * Constructor compatibility under erasure, parameter by parameter: an
+     * erased Object parameter accepts any reference or boxed primitive;
+     * every other parameter must match exactly. The counts must be equal.
+     */
+    private boolean isErasedConstructorCompatible(String ctorParams, String callParams) {
+        java.util.List<String> declared = parameterList(ctorParams);
+        java.util.List<String> passed = parameterList(callParams);
+        if (declared.size() != passed.size() || declared.isEmpty()) {
+            return false;
+        }
+        for (int i = 0; i < declared.size(); i++) {
+            String want = declared.get(i);
+            String have = passed.get(i);
+            if (want.equals(have)) {
+                continue;
+            }
+            if (want.equals("Ljava/lang/Object;")) {
+                if (have.startsWith("L") || isBoxablePrimitive(have)) {
+                    continue; // any reference or boxed primitive fits
+                }
+            }
+            return false;
+        }
+        return true;
+    }
+
+    /** Splits a "(A B C)" descriptor list into parameter descriptors. */
+    private java.util.List<String> parameterList(String descriptorList) {
+        String body = descriptorList.substring(1, descriptorList.length() - 1);
+        java.util.List<String> list = new java.util.ArrayList<>();
+        int i = 0;
+        while (i < body.length()) {
+            char c = body.charAt(i);
+            if (c == 'L') {
+                int semi = body.indexOf(';', i);
+                list.add(body.substring(i, semi + 1));
+                i = semi + 1;
+            } else if (c == '[') {
+                int j = i;
+                while (j < body.length() && body.charAt(j) == '[') {
+                    j++;
+                }
+                if (j < body.length() && body.charAt(j) == 'L') {
+                    int semi = body.indexOf(';', j);
+                    list.add(body.substring(i, semi + 1));
+                    i = semi + 1;
+                } else {
+                    list.add(body.substring(i, j + 1));
+                    i = j + 1;
+                }
+            } else {
+                list.add(body.substring(i, i + 1));
+                i++;
+            }
+        }
+        return list;
+    }
+
+    private boolean isBoxablePrimitive(String descriptor) {
+        return switch (descriptor) {
+            case "I", "J", "Z", "C", "B", "S", "F", "D" -> true;
+            default -> false;
+        };
     }
 
     /** Class-name resolution: the class under compilation, then same
@@ -1336,7 +1421,17 @@ public final class SemanticAnalyzer {
             return false;
         }
         String returnDescriptor = methodReturnDescriptor(method.descriptor());
-        attribution.put(call, new TypeDescriptor(returnDescriptor));
+        // generics: when the receiver is a parameterized type and the method
+        // returns the erased Object, substitute the receiver's first type
+        // argument (erasure semantics: the compiler inserts the cast)
+        String typeArgument = parameterizedReceiverArgument(call, attribution);
+        if (typeArgument != null && returnDescriptor.equals("Ljava/lang/Object;")) {
+            attribution.put(call, new TypeDescriptor(typeArgument));
+            attribution.put("castAfterCall:" + System.identityHashCode(call),
+                    TypeDescriptor.BOOLEAN);
+        } else {
+            attribution.put(call, new TypeDescriptor(returnDescriptor));
+        }
         callDescriptors.put(call, new TypeDescriptor(method.descriptor()));
         attribution.put("callDescriptor:" + System.identityHashCode(call),
                 new TypeDescriptor(method.descriptor()));
@@ -1344,7 +1439,23 @@ public final class SemanticAnalyzer {
     }
 
     /**
-     * Method resolution: exact descriptor, then java.lang.Object fallback
+     * Returns the first type-argument descriptor of the receiver's declared
+     * parameterized type, or null when not parameterized (M5 subset).
+     */
+    private String parameterizedReceiverArgument(MethodInvocationExpression call,
+                                                 Attribution attribution) {
+        if (!(call.receiver() instanceof IdentifierExpression id)) {
+            return null;
+        }
+        String declared = declaredParameterizedTypes.get(id.name());
+        return declared;
+    }
+
+    /** Map of local name -> first type-argument descriptor (M5 generics). */
+    private final Map<String, String> declaredParameterizedTypes = new HashMap<>();
+
+    /**
+     * Method resolution: exact descriptor, then the java.lang.Object fallback
      * for one reference argument, then per-argument numeric widening
      * (M2 subset of JLS strict invocation).
      */
@@ -1436,6 +1547,15 @@ public final class SemanticAnalyzer {
     // Helpers
 
     private TypeDescriptor sourceTypeToDescriptor(String name, int dims) {
+        // generic type parameter: erased to Object (M5 subset: uppercase
+        // single-letter names like T, E, K, V, R)
+        if (name != null && name.length() == 1 && Character.isUpperCase(name.charAt(0))) {
+            TypeDescriptor erased = TypeDescriptor.OBJECT;
+            for (int i = 0; i < dims; i++) {
+                erased = TypeDescriptor.arrayOf(erased);
+            }
+            return erased;
+        }
         TypeDescriptor base = switch (name) {
             case "void" -> TypeDescriptor.VOID;
             case "int" -> TypeDescriptor.INT;

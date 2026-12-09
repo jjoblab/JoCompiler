@@ -601,6 +601,15 @@ public final class BytecodeEmitter {
         push(VerificationType.OBJECT, "[L" + elementInternalName + ";");
     }
 
+    /** Emits {@code checkcast <class>}: reference stays, retyped in simulation. */
+    public void emitCheckCast(String internalName) {
+        // pop and push the same reference: the type narrows
+        pop();
+        instructions.add(new Instruction(0xc0, new int[]{pool.classInfo(internalName)}, null,
+                "checkcast " + internalName));
+        push(VerificationType.OBJECT, "L" + internalName + ";");
+    }
+
     /** Emits {@code arraylength}: pops the array, pushes the int. */
     public void emitArrayLength() {
         pop();
@@ -900,7 +909,7 @@ public final class BytecodeEmitter {
         Label label = instruction.label();
         switch (instruction.opcode()) {
             case LDC, NEWARRAY -> writeU1(out, operands[0]);
-            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8 -> writeU2(out, operands[0]);
+            case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8, 0xc0 -> writeU2(out, operands[0]);
             case ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE, ASTORE ->
                 writeU1(out, operands[0]);
             case BIPUSH -> writeU1(out, operands[0]);
@@ -955,7 +964,7 @@ public final class BytecodeEmitter {
             case LDC, ILOAD, LLOAD, FLOAD, DLOAD, ALOAD, ISTORE, LSTORE, FSTORE, DSTORE,
                     ASTORE, BIPUSH, NEWARRAY -> 2;
             case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW,
-                    SIPUSH, 0xbd, 0xb8 -> 3;
+                    SIPUSH, 0xbd, 0xb8, 0xc0 -> 3;
             case IINC -> 3;
             default -> instruction.label() != null || instruction.operands().length == 1 ? 3 : 1;
         };

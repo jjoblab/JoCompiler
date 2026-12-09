@@ -734,10 +734,13 @@ public final class JvmBytecodeGenerator {
             emitter.emit(0x59, "dup");
             // the emitter's emitNew pushed one; dup pushes one more
             emitter.pushRaw(1);
-            for (Expression arg : news.arguments()) {
-                generateExpression(arg, emitter, localSlots);
-            }
             String ctorDescriptor = newCtorDescriptor(news);
+            for (int i = 0; i < news.arguments().size(); i++) {
+                Expression arg = news.arguments().get(i);
+                generateExpression(arg, emitter, localSlots);
+                // boxing: a primitive argument to an Object parameter
+                emitBoxingIfNeeded(emitter, arg, ctorDescriptor, i);
+            }
             emitter.emitInvokeSpecial(className, "<init>", ctorDescriptor);
             return;
         }
@@ -812,13 +815,19 @@ public final class JvmBytecodeGenerator {
                 emitter.raiseStack(stackBase + 1);
             }
             String owner = resolveOwner(call.receiver());
-            String callDescriptor = callDescriptor(call);
-            boolean receiverIsClassQualifier = call.receiver() instanceof IdentifierExpression id
-                    && !localSlots.containsKey(id.name());
-            if (receiverIsClassQualifier) {
-                emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
-            } else {
-                emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
+            // prefer the resolved method descriptor from the attribution:
+            // erased signatures (e.g. add(Object)) must be emitted as resolved
+            TypeDescriptor resolved = attribution.get(
+                    "callDescriptor:" + System.identityHashCode(call));
+            String callDescriptor = resolved != null ? resolved.descriptor()
+                    : callDescriptor(call);
+            emitter.emitInvokeVirtual(owner, call.name(), callDescriptor);
+            // generics: cast the erased Object return to the substituted type
+            if (attribution.get("castAfterCall:" + System.identityHashCode(call)) != null) {
+                String substituted = typeOf(call).descriptor();
+                if (substituted.startsWith("L")) {
+                    emitter.emitCheckCast(substituted.substring(1, substituted.length() - 1));
+                }
             }
             return;
         }
@@ -985,6 +994,79 @@ public final class JvmBytecodeGenerator {
         localSlots.remove(idxKey);
         localSlots.remove(arrKey);
         localSlots.remove(fs.variableName());
+    }
+
+    /**
+     * Boxes a primitive argument on the stack when the corresponding
+     * parameter of the invoked constructor is the erased Object (Integer/
+     * Long/... valueOf).
+     */
+    private void emitBoxingIfNeeded(BytecodeEmitter emitter, Expression arg,
+                                     String ctorDescriptor, int argumentIndex) {
+        String argDescriptor = typeOf(arg).descriptor();
+        if (argDescriptor.length() != 1 || "VJ".contains(argDescriptor)) {
+            if (argDescriptor.length() != 1) {
+                return; // reference: no boxing
+            }
+        }
+        // find the i-th parameter descriptor of the constructor
+        String params = ctorDescriptor.substring(1, ctorDescriptor.indexOf(')'));
+        java.util.List<String> descriptors = new java.util.ArrayList<>();
+        int i = 0;
+        while (i < params.length()) {
+            char c = params.charAt(i);
+            if (c == 'L') {
+                int semi = params.indexOf(';', i);
+                descriptors.add(params.substring(i, semi + 1));
+                i = semi + 1;
+            } else if (c == '[') {
+                int j = i;
+                while (j < params.length() && params.charAt(j) == '[') {
+                    j++;
+                }
+                if (j < params.length() && params.charAt(j) == 'L') {
+                    int semi = params.indexOf(';', j);
+                    descriptors.add(params.substring(i, semi + 1));
+                    i = semi + 1;
+                } else {
+                    descriptors.add(params.substring(i, j + 1));
+                    i = j + 1;
+                }
+            } else {
+                descriptors.add(params.substring(i, i + 1));
+                i++;
+            }
+        }
+        if (argumentIndex >= descriptors.size()) {
+            return;
+        }
+        String paramDescriptor = descriptors.get(argumentIndex);
+        if (!paramDescriptor.equals("Ljava/lang/Object;")) {
+            return;
+        }
+        String wrapper = wrapperOf(argDescriptor);
+        if (wrapper == null) {
+            return;
+        }
+        // valueOf(primitive) returns the wrapper type (Integer, Long, ...)
+        String wrapperDescriptor = "L" + wrapper + ";";
+        String valueOfDescriptor = "(" + argDescriptor + ")" + wrapperDescriptor;
+        emitter.emitInvokeStatic(wrapper, "valueOf", valueOfDescriptor);
+    }
+
+    /** Wrapper class for a primitive descriptor, null for non-boxables. */
+    private String wrapperOf(String primitiveDescriptor) {
+        return switch (primitiveDescriptor) {
+            case "I" -> "java/lang/Integer";
+            case "J" -> "java/lang/Long";
+            case "Z" -> "java/lang/Boolean";
+            case "C" -> "java/lang/Character";
+            case "B" -> "java/lang/Byte";
+            case "S" -> "java/lang/Short";
+            case "F" -> "java/lang/Float";
+            case "D" -> "java/lang/Double";
+            default -> null;
+        };
     }
 
     /** Internal name of the class being instantiated. */
@@ -1622,6 +1704,14 @@ public final class JvmBytecodeGenerator {
     private TypeDescriptor sourceTypeToDescriptor(String name, int dims) {
         if (name == null) {
             return TypeDescriptor.OBJECT; // error-recovery artifact
+        }
+        // generic type parameter: erased to Object (matches the semantic pass)
+        if (name.length() == 1 && Character.isUpperCase(name.charAt(0))) {
+            TypeDescriptor erased = TypeDescriptor.OBJECT;
+            for (int i = 0; i < dims; i++) {
+                erased = TypeDescriptor.arrayOf(erased);
+            }
+            return erased;
         }
         TypeDescriptor base = switch (name) {
             case "void" -> TypeDescriptor.VOID;

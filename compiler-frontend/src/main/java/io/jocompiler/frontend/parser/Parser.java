@@ -136,6 +136,25 @@ public final class Parser {
             return null;
         }
         String name = expectIdentifier("class name");
+        // type parameters of a generic class: skipped (erasure — T becomes Object)
+        if (peek() == TokenType.LT) {
+            int depth = 0;
+            while (peek() != TokenType.EOF) {
+                TokenType t = take().type();
+                if (t == TokenType.LT) {
+                    depth++;
+                } else if (t == TokenType.GT) {
+                    depth--;
+                } else if (t == TokenType.SHR) {
+                    depth -= 2;
+                } else if (t == TokenType.USHR) {
+                    depth -= 3;
+                }
+                if (depth == 0) {
+                    break;
+                }
+            }
+        }
         String superName = null;
         if (peek() == TokenType.EXTENDS) {
             take();
@@ -319,13 +338,28 @@ public final class Parser {
             take();
             name = name + "." + IdentifierOrKeywordAsName();
         }
+        // type arguments: List<String>, Map<K,V>, diamond <>
+        List<TypeReference> typeArguments = new ArrayList<>();
+        if (peek() == TokenType.LT) {
+            take();
+            if (peek() == TokenType.GT) {
+                take(); // diamond <>: erased, no arguments
+            } else {
+                typeArguments.add(parseTypeReference());
+                while (peek() == TokenType.COMMA) {
+                    take();
+                    typeArguments.add(parseTypeReference());
+                }
+                expect(TokenType.GT);
+            }
+        }
         int dims = 0;
         while (peek() == TokenType.LBRACKET) {
             take();
             expect(TokenType.RBRACKET);
             dims++;
         }
-        return new TypeReference(start.position(), name, dims);
+        return new TypeReference(start.position(), name, dims, typeArguments);
     }
 
     /** Parses a qualified name (packages, imports). */
@@ -657,6 +691,29 @@ public final class Parser {
         i = skipQualifiedIdentifier(i);
         if (i < 0) {
             return false;
+        }
+        // generic type arguments: skip <...> (balanced, handles nested and >>)
+        if (tokens.get(i).type() == TokenType.LT) {
+            int depth = 0;
+            while (i < tokens.size()) {
+                TokenType t = tokens.get(i).type();
+                if (t == TokenType.LT) {
+                    depth++;
+                } else if (t == TokenType.GT) {
+                    depth--;
+                } else if (t == TokenType.SHR) {
+                    depth -= 2;
+                } else if (t == TokenType.USHR) {
+                    depth -= 3;
+                }
+                i++;
+                if (depth == 0) {
+                    break;
+                }
+            }
+            if (depth != 0) {
+                return false;
+            }
         }
         // array dims
         while (tokens.get(i).type() == TokenType.LBRACKET) {
@@ -993,6 +1050,26 @@ public final class Parser {
                 while (peek() == TokenType.DOT) {
                     take();
                     typeName += "." + IdentifierOrKeywordAsName();
+                }
+                // generic instantiation: skip type arguments (erased at
+                // runtime); handles nested <> and the >> closing of two levels
+                if (peek() == TokenType.LT) {
+                    int depth = 0;
+                    while (peek() != TokenType.EOF) {
+                        TokenType t = take().type();
+                        if (t == TokenType.LT) {
+                            depth++;
+                        } else if (t == TokenType.GT) {
+                            depth--;
+                        } else if (t == TokenType.SHR) {
+                            depth -= 2;
+                        } else if (t == TokenType.USHR) {
+                            depth -= 3;
+                        }
+                        if (depth == 0) {
+                            break;
+                        }
+                    }
                 }
                 if (peek() == TokenType.LBRACKET) {
                     // new T[expr] (single-dimension arrays in M4)

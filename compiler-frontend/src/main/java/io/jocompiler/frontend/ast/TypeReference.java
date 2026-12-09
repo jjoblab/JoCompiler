@@ -13,11 +13,19 @@ public final class TypeReference extends AstNode {
     /** Primitive or simple/qualified name as written. */
     private final String name;
     private final int arrayDimensions;
+    /** Type arguments as written ({@code <String, T>}), empty when absent. */
+    private final List<TypeReference> typeArguments;
 
     public TypeReference(SourcePosition position, String name, int arrayDimensions) {
+        this(position, name, arrayDimensions, List.of());
+    }
+
+    public TypeReference(SourcePosition position, String name, int arrayDimensions,
+                         List<TypeReference> typeArguments) {
         super(position);
         this.name = name;
         this.arrayDimensions = arrayDimensions;
+        this.typeArguments = List.copyOf(typeArguments);
     }
 
     public String name() {
@@ -26,6 +34,16 @@ public final class TypeReference extends AstNode {
 
     public int arrayDimensions() {
         return arrayDimensions;
+    }
+
+    /** Type arguments of a parameterized type; empty for raw types. */
+    public List<TypeReference> typeArguments() {
+        return typeArguments;
+    }
+
+    /** True when written with explicit type arguments. */
+    public boolean isParameterized() {
+        return !typeArguments.isEmpty();
     }
 
     /** True for the eight primitive types and void. */

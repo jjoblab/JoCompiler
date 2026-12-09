@@ -142,6 +142,17 @@ public final class ClassSymbolTable {
                 return m;
             }
         }
+        // generics erasure: an erased Object parameter accepts any single
+        // reference argument (Box.set(Object) for set(String))
+        for (Member m : methods(name)) {
+            String params = m.descriptor().substring(0, m.descriptor().indexOf(')') + 1);
+            if (params.equals("(Ljava/lang/Object;")
+                    && !parametersDescriptor.equals("(Ljava/lang/Object;)")
+                    && (isReferenceParameterList(parametersDescriptor)
+                        || isPrimitiveParameterList(parametersDescriptor))) {
+                return m;
+            }
+        }
         String owner = superInternalName;
         int depth = 0;
         while (owner != null && depth < 64) {
@@ -164,6 +175,20 @@ public final class ClassSymbolTable {
             depth++;
         }
         return null;
+    }
+
+    /** True when the descriptor is a parenthesised reference parameter. */
+    private boolean isReferenceParameterList(String descriptor) {
+        return descriptor.startsWith("(L") && descriptor.indexOf(';') > 2
+                && descriptor.endsWith(";)");
+    }
+
+    /** True when the descriptor is one boxed primitive parameter. */
+    private boolean isPrimitiveParameterList(String descriptor) {
+        return switch (descriptor) {
+            case "(I)", "(J)", "(Z)", "(C)", "(B)", "(S)", "(F)", "(D)" -> true;
+            default -> false;
+        };
     }
 
     /** Constructors of a class on the classpath. */
@@ -192,6 +217,10 @@ public final class ClassSymbolTable {
     private String descriptorOf(String typeName, int dims) {
         if (typeName == null) {
             return "Ljava/lang/Object;"; // recovery: malformed member
+        }
+        // generic type parameters erase to Object
+        if (typeName.length() == 1 && Character.isUpperCase(typeName.charAt(0))) {
+            return "[".repeat(dims) + "Ljava/lang/Object;";
         }
         String base = switch (typeName) {
             case "void" -> "V";
