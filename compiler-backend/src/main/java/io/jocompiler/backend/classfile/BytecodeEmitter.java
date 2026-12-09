@@ -140,9 +140,19 @@ public final class BytecodeEmitter {
         }
         VerificationType top = stackTypes.remove(stackTypes.size() - 1);
         stackTypeNames.remove(stackTypeNames.size() - 1);
-        if (top == VerificationType.TOP && !stackTypes.isEmpty()
+        // long/double occupy two stack slots ([.., TOP, LONG] pushed by
+        // push()): popping one must drop its second word too
+        if (top == VerificationType.LONG || top == VerificationType.DOUBLE) {
+            if (!stackTypes.isEmpty()
+                    && stackTypes.get(stackTypes.size() - 1) == VerificationType.TOP) {
+                stackTypes.remove(stackTypes.size() - 1);
+                stackTypeNames.remove(stackTypeNames.size() - 1);
+            }
+        } else if (top == VerificationType.TOP && !stackTypes.isEmpty()
                 && (stackTypes.get(stackTypes.size() - 1) == VerificationType.LONG
                     || stackTypes.get(stackTypes.size() - 1) == VerificationType.DOUBLE)) {
+            // popping a bare TOP sitting on a long/double head: the two-word
+            // value's head is below — remove the whole value
             stackTypes.remove(stackTypes.size() - 1);
             stackTypeNames.remove(stackTypeNames.size() - 1);
         }
@@ -264,14 +274,38 @@ public final class BytecodeEmitter {
         localTypeNames.addAll(frame.localNames());
     }
 
+    /**
+     * Marks a local slot dead (TOP): a dead temporary's stale type must not
+     * leak into later frames when the slot is reused (e.g. an exception
+     * variable over a switch-expression temp).
+     */
+    public void invalidateLocal(int slot) {
+        while (localTypes.size() <= slot) {
+            localTypes.add(VerificationType.TOP);
+            localTypeNames.add(null);
+        }
+        localTypes.set(slot, VerificationType.TOP);
+        localTypeNames.set(slot, null);
+    }
+
+    /** Highest local slot index seen so far in this method. */
+    public int highestDeclaredSlot() {
+        return localTypes.size() - 1;
+    }
+
     public void bind(Label label) {
         label.bind(instructions.size());
         Frame arrival = gotoArrivals.get(label);
+        Frame branchArrival = branchArrivals.get(label);
         if (arrival == null) {
-            // no goto jumped here: a branch may have (its arrival frame is
-            // the truthful state at the label, not the linear simulation
-            // which an earlier goto may have cleared)
-            arrival = branchArrivals.get(label);
+            arrival = branchArrival;
+        } else if (branchArrival != null
+                && !stackShapesEqual(arrival, branchArrival)) {
+            // diverging goto/branch arrivals at one label: statement-level
+            // labels run with an empty operand stack at runtime; residual
+            // mid-expression values on either side are simulation noise
+            arrival = branchArrival.stack().isEmpty() ? branchArrival
+                    : (arrival.stack().isEmpty() ? arrival : emptyStackFrame(arrival));
         }
         if (arrival != null) {
             // a goto already jumped here: its transported stack becomes the
@@ -287,6 +321,12 @@ public final class BytecodeEmitter {
             frames.put(label, snapshotFrame());
         }
         frameOrder.add(label);
+    }
+
+    /** Same frame with an empty operand stack (statement-level labels). */
+    private Frame emptyStackFrame(Frame frame) {
+        return new Frame(frame.locals(), frame.localNames(),
+                List.of(), List.of());
     }
 
     private Frame snapshotFrame() {
@@ -326,14 +366,24 @@ public final class BytecodeEmitter {
     /** Emits {@code ldc} for a string constant. */
     public void emitLdcString(String value) {
         int poolIndex = pool.stringInfo(value);
-        instructions.add(new Instruction(LDC, new int[]{poolIndex}, null, "ldc string"));
+        addLdcInstruction(poolIndex, "ldc string");
         push(VerificationType.OBJECT, "Ljava/lang/String;");
+    }
+
+    /** ldc with an index above 255 needs the wide ldc_w form. */
+    private void addLdcInstruction(int poolIndex, String comment) {
+        if (poolIndex > 0xFF) {
+            instructions.add(new Instruction(0x13, new int[]{poolIndex}, null,
+                    comment + " (wide)"));
+        } else {
+            instructions.add(new Instruction(LDC, new int[]{poolIndex}, null, comment));
+        }
     }
 
     /** Emits {@code ldc} for an int constant too large for sipush. */
     public void emitLdcInt(int value) {
         int poolIndex = pool.integerInfo(value);
-        instructions.add(new Instruction(LDC, new int[]{poolIndex}, null, "ldc int"));
+        addLdcInstruction(poolIndex, "ldc int");
         push(VerificationType.INTEGER, "I");
     }
 
@@ -469,8 +519,7 @@ public final class BytecodeEmitter {
     /** Emits {@code ldc <class>}: pushes the Class object. */
     public void emitLdcClass(String internalName) {
         int poolIndex = pool.classInfo(internalName);
-        instructions.add(new Instruction(0x12, new int[]{poolIndex}, null,
-                "ldc class " + internalName));
+        addLdcInstruction(poolIndex, "ldc class " + internalName);
         push(VerificationType.OBJECT, "Ljava/lang/Class;");
     }
 
@@ -570,10 +619,11 @@ public final class BytecodeEmitter {
         if (existing == null) {
             gotoArrivals.put(target, current);
         } else if (!stackShapesEqual(existing, current)) {
-            // keep the wider of the two transported states: the stricter
-            // shape wins as the frame at the target
-            gotoArrivals.put(target, existing.stack().size() >= current.stack().size()
-                    ? existing : current);
+            // differing goto arrivals: the EMPTY stack is the only state a
+            // well-formed generator transports to a label used as a
+            // control-flow join; residual values mean an earlier goto
+            // captured mid-expression state — prefer the clean state
+            gotoArrivals.put(target, current.stack().isEmpty() ? current : existing);
         }
         // The goto ends the current linear path: the code after it starts a
         // new fall-through path with an empty stack.
@@ -593,10 +643,17 @@ public final class BytecodeEmitter {
         return true;
     }
 
-    /** Emits {@code pop} and pops one value from the simulation. */
+    /**
+     * Emits {@code pop} (or {@code pop2} for a long/double result) and pops
+     * the discarded value from the simulation.
+     */
     public void emitPop() {
+        boolean twoWord = !stackTypes.isEmpty()
+                && (stackTypes.get(stackTypes.size() - 1) == VerificationType.LONG
+                    || stackTypes.get(stackTypes.size() - 1) == VerificationType.DOUBLE);
         pop();
-        instructions.add(new Instruction(POP, new int[0], null, "pop"));
+        instructions.add(new Instruction(twoWord ? 0x58 : POP, new int[0], null,
+                twoWord ? "pop2" : "pop"));
     }
 
     /** Emits an arithmetic opcode with its stack effect. */
@@ -1008,6 +1065,7 @@ public final class BytecodeEmitter {
         Label label = instruction.label();
         switch (instruction.opcode()) {
             case LDC, NEWARRAY -> writeU1(out, operands[0]);
+            case 0x13 -> writeU2(out, operands[0]); // ldc_w: u2 index
             case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW, 0xbd, 0xb8, 0xc0, 0xb3, 0xc1 -> writeU2(out, operands[0]);
             case 0xb9 -> { // invokeinterface: u2 index, u1 count, u1 zero
                 writeU2(out, operands[0]);
@@ -1068,6 +1126,7 @@ public final class BytecodeEmitter {
                     ASTORE, BIPUSH, NEWARRAY -> 2;
             case LDC2_W, GETSTATIC, GETFIELD, PUTFIELD, INVOKEVIRTUAL, INVOKESPECIAL, NEW,
                     SIPUSH, 0xbd, 0xb8, 0xc0, 0xb3, 0xc1 -> 3;
+            case 0x13 -> 3; // ldc_w
             case 0xb9 -> 5; // invokeinterface: indexbyte1, indexbyte2, count, 0
             case IINC -> 3;
             default -> instruction.label() != null || instruction.operands().length == 1 ? 3 : 1;
@@ -1139,15 +1198,19 @@ public final class BytecodeEmitter {
             entries.add(new Entry(offset, frame));
         }
         entries.sort((a, b) -> Integer.compare(a.offset(), b.offset()));
-        // deduplicate per offset (fall-through joins)
-        List<Entry> unique = new ArrayList<>(entries.size());
-        int lastOffset = -1;
+        // deduplicate per offset (fall-through joins): when several labels
+        // bind at the same pc, prefer the frame with an EMPTY stack —
+        // statement-level joins run empty at runtime; mid-expression
+        // residuals are simulation noise
+        java.util.Map<Integer, Entry> byOffset = new java.util.LinkedHashMap<>();
         for (Entry e : entries) {
-            if (e.offset() != lastOffset) {
-                unique.add(e);
-                lastOffset = e.offset();
+            Entry existing = byOffset.get(e.offset());
+            if (existing == null
+                    || (existing.frame().stack().size() > 0 && e.frame().stack().isEmpty())) {
+                byOffset.put(e.offset(), e);
             }
         }
+        List<Entry> unique = new ArrayList<>(byOffset.values());
         if (unique.size() > 65535) {
             throw new IllegalStateException("too many frames");
         }
@@ -1192,9 +1255,26 @@ public final class BytecodeEmitter {
 
     private void writeVerificationTypes(ByteArrayOutputStream out, List<VerificationType> types,
                                          List<String> names) {
-        writeU2(out, types.size());
+        // long/double occupy two LOCAL slots but the verification array
+        // carries them as ONE entry: their second TOP word (appended by
+        // setLocal/push for slot accounting) is filtered out here; the
+        // same applies to STACK entries (Item_Top of a two-word value)
+        List<VerificationType> effective = new java.util.ArrayList<>();
+        List<String> effectiveNames = new java.util.ArrayList<>();
         for (int i = 0; i < types.size(); i++) {
-            VerificationType type = types.get(i);
+            VerificationType t = types.get(i);
+            if (t == VerificationType.TOP && i > 0
+                    && (types.get(i - 1) == VerificationType.LONG
+                        || types.get(i - 1) == VerificationType.DOUBLE)) {
+                continue; // second word of a two-slot value: implicit
+            }
+            effective.add(t);
+            effectiveNames.add(i < names.size() ? names.get(i) : null);
+        }
+        writeU2(out, effective.size());
+        for (int i = 0; i < effective.size(); i++) {
+            VerificationType type = effective.get(i);
+            String name = effectiveNames.get(i);
             switch (type) {
                 case TOP -> writeU1(out, 0);
                 case INTEGER -> writeU1(out, 1);
@@ -1205,7 +1285,6 @@ public final class BytecodeEmitter {
                 case UNINITIALIZED_THIS -> writeU1(out, 6);
                 case OBJECT -> {
                     writeU1(out, 7);
-                    String name = names.get(i);
                     String internal;
                     if (name == null || name.isEmpty()) {
                         internal = "java/lang/Object";

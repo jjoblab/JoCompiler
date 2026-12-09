@@ -739,6 +739,9 @@ public final class JvmBytecodeGenerator {
             emitter.markLine(stmt.position().line());
             BytecodeEmitter.Label elseLabel = emitter.newLabel();
             BytecodeEmitter.Label endLabel = emitter.newLabel();
+            // pattern bindings die at the if's join: their slot must read
+            // TOP in every join frame (the skip path never assigns it)
+            int patternSlot = patternBindingSlotOf(iff.condition());
             generateCondition(iff.condition(), elseLabel, emitter, localSlots);
             generateStatement(iff.thenBranch(), emitter, localSlots);
             // If the then-branch ends in an unconditional jump (break/
@@ -750,6 +753,10 @@ public final class JvmBytecodeGenerator {
             emitter.bind(elseLabel);
             if (iff.elseBranch() != null) {
                 generateStatement(iff.elseBranch(), emitter, localSlots);
+            }
+            if (patternSlot >= 0) {
+                emitter.invalidateLocal(patternSlot);
+                localSlots.remove(patternBindingNameOf(iff.condition()));
             }
             emitter.bind(endLabel);
             return;
@@ -862,19 +869,36 @@ public final class JvmBytecodeGenerator {
                 + " is not implemented in the M2 generator", stmt.position());
     }
 
+    /** Highest slot ever allocated in this method (catch vars must not
+     * collide with try-body locals across separate shadow maps). */
+    private int slotCeiling = 0;
+
     private int allocateSlot(Map<String, Integer> localSlots, String name, String descriptor,
                              BytecodeEmitter emitter) {
         int slot = nextFreeSlot(localSlots);
+        if (slot > slotCeiling) {
+            slotCeiling = slot;
+        }
         localSlots.put(name, slot);
+        slotDescriptors.put(name, descriptor);
         return slot;
     }
 
     /** First slot index unused by the live locals (fills holes). */
+    /** Slot index by local name, with descriptors for two-word tracking. */
+    private final java.util.Map<String, String> slotDescriptors =
+            new java.util.HashMap<>();
+
     private int nextFreeSlot(Map<String, Integer> localSlots) {
         java.util.Set<Integer> used = new java.util.HashSet<>();
-        for (int s : localSlots.values()) {
+        for (var entry : localSlots.entrySet()) {
+            int s = entry.getValue();
             used.add(s);
-            // long/double neighbours are tracked through separate entries
+            String descriptor = slotDescriptors.get(entry.getKey());
+            if (descriptor != null && (descriptor.equals("J") || descriptor.equals("D"))) {
+                // the second word of a long/double is unusable
+                used.add(s + 1);
+            }
         }
         int slot = 0;
         while (used.contains(slot)) {
@@ -1342,7 +1366,32 @@ public final class JvmBytecodeGenerator {
 
         emitter.bind(start);
         Frame tryEntry = emitter.currentFrame();
+        // locals alive at entry: the try body may declare new ones on shadow
+        // maps we cannot see; remember the entry map to invalidate them all
+        java.util.Map<String, Integer> entryLocals = new HashMap<>(localSlots);
+        int slotsAtEntry = localSlots.values().stream().max(Integer::compare).orElse(0);
         generateStatement(ts.tryBody(), emitter, localSlots);
+        // try-body locals die at the try exit: every path to afterCatch must
+        // agree on their slots being dead (top) or the verifier rejects the
+        // merge with the catch paths
+        java.util.Set<String> entryNames = new java.util.HashSet<>(entryLocals.keySet());
+        for (var entry2 : localSlots.entrySet()) {
+            if (!entryNames.contains(entry2.getKey())) {
+                emitter.invalidateLocal(entry2.getValue());
+            }
+        }
+        // the try body declares locals on shadow maps invisible here: any
+        // slot above the entry ceiling is a try-body local and dies now
+        int entryCeiling = 0;
+        for (int s : entryLocals.values()) {
+            if (s > entryCeiling) {
+                entryCeiling = s;
+            }
+        }
+        for (int s = entryCeiling + 1; s <= emitter.highestDeclaredSlot(); s++) {
+            emitter.invalidateLocal(s);
+        }
+        Frame tryExit = emitter.currentFrame();
         emitter.bind(end);
         emitter.emitGoto(afterCatch, "try done");
 
@@ -1353,8 +1402,14 @@ public final class JvmBytecodeGenerator {
             BytecodeEmitter.Label handler = emitter.newLabel();
             emitter.bindExceptionHandler(handler, caughtTypeOf(c), tryEntry);
             // the exception reference arrives on the operand stack: store it
+            // above every slot the try body may have used (its shadow map is
+            // not visible here) so the handler frame never conflicts with a
+            // try-body local of the same slot
             String caught = caughtTypeOf(c);
-            int slot = allocateSlot(catchSlots, c.variableName(), caught, emitter);
+            int slot = slotCeiling + 1;
+            slotCeiling = slot;
+            catchSlots.put(c.variableName(), slot);
+            emitter.declareLocal(slot, caught);
             emitter.emitStoreLocal(slot, caught);
             generateStatement(c.body(), emitter, catchSlots);
             emitter.emitGoto(afterCatch, "catch done");
@@ -1362,8 +1417,6 @@ public final class JvmBytecodeGenerator {
             pending.catchTypes.add(caught);
         }
 
-        // finally: catch-all over the whole try (and handlers) that runs the
-        // finally block and rethrows
         if (ts.finallyBody() != null) {
             BytecodeEmitter.Label anyHandler = emitter.newLabel();
             // the any-handler covers the try range and the catch handlers
@@ -1382,12 +1435,13 @@ public final class JvmBytecodeGenerator {
             pending.handlers.add(anyHandler);
             pending.catchTypes.add(null); // catch-all
             // the finally on the normal exit; the linear state resumes from
-            // the try-entry locals (handler locals must not leak forward)
-            emitter.adoptLocals(tryEntry);
+            // the try-exit locals (try-body locals stay live with their
+            // types; handler locals must not leak forward)
+            emitter.adoptLocals(tryExit);
             emitter.bind(afterCatch);
             generateStatement(ts.finallyBody(), emitter, localSlots);
         } else {
-            emitter.adoptLocals(tryEntry);
+            emitter.adoptLocals(tryExit);
             emitter.bind(afterCatch);
             pendingTries.add(pending);
         }
@@ -1607,6 +1661,9 @@ public final class JvmBytecodeGenerator {
         emitter.bind(endLabel);
         // the value may be narrower than the expression's type: widen
         emitConversionTo(emitter, resultType, resultDescriptor);
+        // the selector temp is dead: its slot will be reused (locals of the
+        // enclosing method, catch variables...) and must not leak its type
+        emitter.invalidateLocal(selectorSlot);
     }
 
     /** Int constant of a case label (int literal or char). */
@@ -1640,6 +1697,28 @@ public final class JvmBytecodeGenerator {
     private void emitStoreStaticValue(io.jocompiler.backend.classfile.BytecodeEmitter emitter,
                                        String owner, String name, String descriptor) {
         emitter.emitPutStatic(owner, name, descriptor);
+    }
+
+    /** Slot of the pattern binding of an if condition, -1 when none. */
+    private int patternBindingSlotOf(Expression condition) {
+        if (condition instanceof io.jocompiler.frontend.ast.expr.InstanceOfExpression io
+                && io.bindingName() != null) {
+            TypeDescriptor slotDescriptor = attribution.get(
+                    "patternSlot:" + System.identityHashCode(io));
+            if (slotDescriptor != null) {
+                return Integer.parseInt(slotDescriptor.descriptor());
+            }
+        }
+        return -1;
+    }
+
+    /** Binding name of an if condition's pattern, null when none. */
+    private String patternBindingNameOf(Expression condition) {
+        if (condition instanceof io.jocompiler.frontend.ast.expr.InstanceOfExpression io
+                && io.bindingName() != null) {
+            return io.bindingName();
+        }
+        return null;
     }
 
     /** Internal name of an instanceof tested type. */

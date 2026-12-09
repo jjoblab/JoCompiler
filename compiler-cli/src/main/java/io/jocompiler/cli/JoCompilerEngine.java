@@ -127,28 +127,43 @@ public final class JoCompilerEngine implements JavaCompiler {
                 java.util.Map<io.jocompiler.frontend.ast.ClassDeclaration, Attribution> perType =
                         new java.util.LinkedHashMap<>();
                 boolean anyFailed = false;
+                boolean anyResolutionFailure = false;
                 for (io.jocompiler.frontend.ast.ClassDeclaration declaringType : unit.types()) {
                     Attribution attribution = new Attribution();
                     String typeInternal = internalNameOf(unit, declaringType);
                     SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, typeInternal);
+                    int errorsBeforeType = reporter.all().size();
                     boolean ok = analyzer.analyze(unit, declaringType, attribution);
                     if (!ok) {
-                        // this type failed: other types of the file may still
-                        // compile and register — drop this one only
                         anyFailed = true;
-                        reporter.truncate(errorsBefore);
+                        // resolution-style errors may refer to classes later
+                        // in this batch: drop them and retry; genuine
+                        // semantic errors stay reported (compile fails)
+                        boolean resolutionOnly = reporter.all().stream()
+                                .skip(errorsBeforeType)
+                                .allMatch(d -> d.message() != null
+                                        && (d.message().contains("cannot be resolved")
+                                            || d.message().contains("not on the classpath")
+                                            || d.message().contains("no method")
+                                            || d.message().contains("no constructor")
+                                            || d.message().contains("cannot find")));
+                        if (resolutionOnly) {
+                            anyResolutionFailure = true;
+                            reporter.truncate(errorsBeforeType);
+                        }
                         continue;
                     }
                     perType.put(declaringType, attribution);
                 }
-                if (anyFailed && perType.isEmpty()) {
-                    // nothing compiled: defer the whole snapshot for retry
+                if (anyFailed && anyResolutionFailure && perType.isEmpty()) {
+                    // nothing compiled and only resolution errors: retry the
+                    // whole snapshot now that other classes may register
                     deferred.add(snapshot);
                     continue;
                 }
-                if (anyFailed) {
-                    // some types failed but others compiled: retry the file
-                    // once after the pass so the failed types resolve
+                if (anyFailed && anyResolutionFailure) {
+                    // some resolution failures, other types compiled: retry
+                    // the file once after the pass
                     deferred.add(snapshot);
                 }
 
@@ -205,7 +220,21 @@ public final class JoCompilerEngine implements JavaCompiler {
                     SemanticAnalyzer analyzer = new SemanticAnalyzer(classpath, reporter, typeInternal);
                     int errorsBeforeType = reporter.all().size();
                     if (!analyzer.analyze(unit, declaringType, attribution)) {
-                        reporter.truncate(errorsBeforeType);
+                        // resolution-style errors may still resolve in a
+                        // later round; genuine semantic errors stay reported
+                        // (the final round keeps them for the user)
+                        boolean resolutionOnly = reporter.all().stream()
+                                .skip(errorsBeforeType)
+                                .allMatch(d -> d.message() != null
+                                        && (d.message().contains("cannot be resolved")
+                                            || d.message().contains("not on the classpath")
+                                            || d.message().contains("no method")
+                                            || d.message().contains("no constructor")
+                                            || d.message().contains("cannot find")));
+                        boolean lastRound = round == 2;
+                        if (resolutionOnly && !lastRound) {
+                            reporter.truncate(errorsBeforeType);
+                        }
                         unitFullyCompiled = false;
                         continue;
                     }
