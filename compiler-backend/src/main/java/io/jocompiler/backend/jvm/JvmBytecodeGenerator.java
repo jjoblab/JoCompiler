@@ -793,10 +793,13 @@ public final class JvmBytecodeGenerator {
                         emitter.emitCheckCast(targetInternal);
                     }
                     // boxing: Integer num = 41 -> Integer.valueOf(41);
-                    // Object o = 42 boxes the primitive to its wrapper
+                    // Object o = 42 boxes the primitive to its wrapper.
+                    // Short/Byte targets narrow first (handled below).
                     String boxedWrapper = boxingWrapperOf(valueType, typeDescriptor);
                     if (boxedWrapper == null && valueType.length() == 1
                             && !valueType.equals("V")
+                            && !typeDescriptor.equals("Ljava/lang/Short;")
+                            && !typeDescriptor.equals("Ljava/lang/Byte;")
                             && (typeDescriptor.startsWith("L") || typeDescriptor.startsWith("["))) {
                         String w = wrapperOf(valueType);
                         if (w != null) {
